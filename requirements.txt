@@ -6,4 +6,4 @@ loguru==0.8.0
 psutil==7.2.2
 geoip2==5.4.0
 maxminddb==3.3.0
-publicsuffixlist==1.1.2.20261118
+publicsuffixlist==1.1.2.20261126

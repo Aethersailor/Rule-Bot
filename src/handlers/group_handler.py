@@ -10,9 +10,8 @@ from telegram import Update, Message, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 
 from ..config import Config
-from ..data_manager import DataManager
-from ..utils.text_extractor import extract_domain_for_rules, remove_bot_mention
-from ..utils.domain_utils import is_cn_domain
+from ..utils.text_extractor import extract_first_valid_domain, remove_bot_mention
+from ..utils.domain_utils import extract_second_level_domain, is_cn_domain
 from ..utils.privacy import log_reference
 
 
@@ -49,16 +48,14 @@ class GroupHandler:
             "无需再次写入公开规则库。"
         )
     
-    def __init__(self, config: Config, data_manager: DataManager, handler_manager):
+    def __init__(self, config: Config, handler_manager):
         """初始化群组处理器
         
         Args:
             config: 配置对象
-            data_manager: 数据管理器
             handler_manager: 主处理器管理器（用于复用服务和核心逻辑）
         """
         self.config = config
-        self.data_manager = data_manager
         self.handler_manager = handler_manager
         
         # 缓存机器人用户名（在第一次处理消息时获取）
@@ -158,20 +155,18 @@ class GroupHandler:
             )
             
             # 提取域名
-            domain = await self._extract_domain_from_message(message)
-            
-            if not domain:
-                # 未找到有效域名
+            hostname = self._extract_domain_from_message(message)
+            if hostname and is_cn_domain(hostname):
                 await message.reply_text(
-                    self._build_missing_domain_text(),
+                    self._build_cn_domain_text(hostname),
                     parse_mode='Markdown'
                 )
                 return
-            
-            # 检查是否为 .cn 域名
-            if is_cn_domain(domain):
+
+            domain = extract_second_level_domain(hostname) if hostname else None
+            if not domain:
                 await message.reply_text(
-                    self._build_cn_domain_text(domain),
+                    self._build_missing_domain_text(),
                     parse_mode='Markdown'
                 )
                 return
@@ -194,7 +189,7 @@ class GroupHandler:
                     type(reply_error).__name__,
                 )
     
-    async def _extract_domain_from_message(self, message: Message) -> Optional[str]:
+    def _extract_domain_from_message(self, message: Message) -> Optional[str]:
         """从消息中提取域名（支持回复消息）
         
         优先从当前消息提取，如果当前消息无域名且是回复消息，则从被回复消息提取
@@ -203,14 +198,14 @@ class GroupHandler:
             message: 消息对象
             
         Returns:
-            提取到的可注册域名（主域名），或 None
+            当前消息优先的主机名，或 None
         """
         # 移除 @机器人 提及后提取域名
         text = message.text or ""
         clean_text = remove_bot_mention(text, self._bot_username) if self._bot_username else text
         
         # 1. 先从当前消息提取
-        domain = extract_domain_for_rules(clean_text)
+        domain = extract_first_valid_domain(clean_text)
         if domain:
             logger.debug(
                 "从当前消息提取到域名，domain_ref={}", log_reference(domain)
@@ -220,7 +215,7 @@ class GroupHandler:
         # 2. 如果当前消息无域名，检查是否是回复消息
         if message.reply_to_message:
             reply_text = message.reply_to_message.text or ""
-            domain = extract_domain_for_rules(reply_text)
+            domain = extract_first_valid_domain(reply_text)
             if domain:
                 logger.debug(
                     "从回复消息提取到域名，domain_ref={}", log_reference(domain)
@@ -236,7 +231,7 @@ class GroupHandler:
         username: str,
         user_id: int,
         *,
-        user=None,
+        user,
     ):
         """处理域名请求：查询 + 自动添加
         
@@ -248,11 +243,7 @@ class GroupHandler:
         """
         result = None
         try:
-            identity = (
-                self.handler_manager._format_telegram_identity(user)
-                if user is not None
-                else self.handler_manager.escape_markdown(username)
-            )
+            identity = self.handler_manager._format_telegram_identity(user)
             identity = " ".join(str(identity).split())
             safe_domain = self._escape_inline_code(domain)
             processing_msg = await message.reply_text(
@@ -266,7 +257,7 @@ class GroupHandler:
             )
             
             # 检查用户添加频率限制
-            can_add, remaining = self.handler_manager.check_user_add_limit(user_id)
+            can_add, _ = self.handler_manager.check_user_add_limit(user_id)
             if not can_add:
                 await processing_msg.edit_text(
                     "⚠️ *本小时添加次数已用完*\n\n"

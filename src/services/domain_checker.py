@@ -4,6 +4,7 @@
 """
 
 import asyncio
+from math import ceil
 from typing import Dict, Any, Optional
 from loguru import logger
 
@@ -37,7 +38,6 @@ class DomainChecker:
             second_level = extract_second_level_domain(normalized_domain)
             
             result = {
-                "original_domain": domain,
                 "normalized_domain": normalized_domain,
                 "second_level_domain": second_level,
                 "domain_ips": [],
@@ -137,17 +137,16 @@ class DomainChecker:
             
             # 检查 NS 服务器 IP 归属地
             if ns_servers:
-                configured_resolvers = len(
-                    getattr(self.dns_service, "doh_servers", {}) or {}
-                )
+                configured_resolvers = len(self.dns_service.doh_servers)
                 required_resolvers = min(
                     self.NS_MIN_RESOLVER_ANSWERS,
                     max(1, configured_resolvers),
                 )
                 ns_summary = {}
+                possible_extra_china_hosts = 0
                 
                 ns_evidence_results = await asyncio.gather(
-                    *(self._query_ns_address_evidence(ns) for ns in ns_servers)
+                    *(self.dns_service.query_a_record_evidence(ns) for ns in ns_servers)
                 )
 
                 for ns, evidence in zip(ns_servers, ns_evidence_results):
@@ -168,30 +167,30 @@ class DomainChecker:
                         "china": 0,
                         "foreign": 0,
                         "conflict": 0,
-                        "ips": [],
                         "resolver_answers": len(usable_evidence),
                     }
                     ns_summary[ns] = summary
 
-                    if len(usable_evidence) < required_resolvers:
-                        result["ns_incomplete_hosts"] += 1
-                        continue
-
-                    result["ns_resolved_hosts"] += 1
                     for ip in ns_ips:
                         location = self.geoip_service.get_location_info(ip)
-                        summary["ips"].append(
-                            {"ip": ip, "country": location["country_name"]}
-                        )
-                        if self._is_strict_china_ip(ip, location):
+                        if location["strict_is_china"]:
                             summary["china"] += 1
                         elif location["is_china"]:
                             summary["conflict"] += 1
                         else:
                             summary["foreign"] += 1
 
-                    if summary["china"] == len(ns_ips) and ns_ips:
-                        result["ns_china_hosts"] += 1
+                    complete = len(usable_evidence) >= required_resolvers
+                    if complete:
+                        result["ns_resolved_hosts"] += 1
+                    else:
+                        result["ns_incomplete_hosts"] += 1
+
+                    if summary["china"] == len(ns_ips):
+                        if complete:
+                            result["ns_china_hosts"] += 1
+                        else:
+                            possible_extra_china_hosts += 1
                     elif summary["china"] > 0:
                         result["ns_mixed_hosts"] += 1
                     elif summary["conflict"] > 0:
@@ -203,15 +202,13 @@ class DomainChecker:
                     result["ns_incomplete_hosts"] == 0
                     and resolved_hosts == len(ns_servers)
                 )
-                has_cluster_quorum = (
-                    china_hosts >= self.NS_MIN_CHINA_HOSTS
-                    and china_hosts * self.NS_CHINA_QUORUM_DENOMINATOR
-                    >= resolved_hosts * self.NS_CHINA_QUORUM_NUMERATOR
-                    and result["ns_mixed_hosts"] == 0
-                    and result["ns_conflict_hosts"] == 0
+                minimum_china_hosts = max(
+                    self.NS_MIN_CHINA_HOSTS,
+                    ceil(len(ns_servers) * self.NS_CHINA_QUORUM_NUMERATOR / self.NS_CHINA_QUORUM_DENOMINATOR),
                 )
-                result["ns_china_status"] = bool(
-                    evidence_complete and resolved_hosts and has_cluster_quorum
+                consistent = not result["ns_mixed_hosts"] and not result["ns_conflict_hosts"]
+                result["ns_china_status"] = (
+                    evidence_complete and consistent and china_hosts >= minimum_china_hosts
                 )
 
                 result["details"].append(
@@ -256,6 +253,18 @@ class DomainChecker:
                         )
                     else:
                         result["details"].append(f"{ns}: {foreign_count} 个海外 IP")
+
+                # Missing answers justify a retry only if completing them can still admit this domain.
+                if (
+                    not evidence_complete and consistent
+                    and not result["domain_china_status"] and not result["second_level_china_status"]
+                    and china_hosts + possible_extra_china_hosts >= minimum_china_hosts
+                ):
+                    result["lookup_status"] = "unknown"
+                    result["error_code"] = "temporary_dns"
+                    result["error"] = "NS 多解析器证据不足，请稍后重试"
+                    result["recommendation"] = "⚠️ 当前无法可靠判断 NS 归属，请稍后重试"
+                    return result
             else:
                 result["details"].append("无法查询到 NS 记录")
 
@@ -268,13 +277,8 @@ class DomainChecker:
                 + result["ns_ips"]
             )
             if not observed_ips:
-                classify = getattr(
-                    self.dns_service, "classify_domain_resolution", None
-                )
-                resolution_status = (
-                    await classify(second_level or normalized_domain)
-                    if classify is not None
-                    else "unknown"
+                resolution_status = await self.dns_service.classify_domain_resolution(
+                    second_level or normalized_domain
                 )
                 if resolution_status == "nxdomain":
                     result["lookup_status"] = "nxdomain"
@@ -308,27 +312,6 @@ class DomainChecker:
             )
             return {"error": f"域名检查失败: {str(e)}"}
 
-    async def _query_ns_address_evidence(self, ns: str) -> Dict[str, list]:
-        query_evidence = getattr(
-            self.dns_service, "query_a_record_evidence", None
-        )
-        if callable(query_evidence):
-            evidence = await query_evidence(ns)
-            return evidence if isinstance(evidence, dict) else {}
-        ips = await self.dns_service.query_a_record(ns)
-        return {"legacy": ips} if ips else {}
-
-    def _is_strict_china_ip(self, ip: str, location: Dict[str, Any]) -> bool:
-        strict_check = getattr(
-            self.geoip_service, "is_strict_china_ip", None
-        )
-        if callable(strict_check):
-            try:
-                return bool(strict_check(ip))
-            except Exception:
-                return False
-        return bool(location.get("is_china"))
-    
     def _generate_recommendation(self, check_result: Dict[str, Any]) -> str:
         """根据检查结果生成建议"""
         try:
@@ -337,7 +320,9 @@ class DomainChecker:
             ns_china = check_result["ns_china_status"]
             
             # 决定添加哪个域名（始终使用二级域名）
-            target_domain = check_result["second_level_domain"] if check_result["second_level_domain"] else check_result["normalized_domain"]
+            target_domain = check_result["second_level_domain"]
+            if not target_domain:
+                return "无法提取可注册域名，不能添加直连规则"
             domain_type = "可注册域名"
             
             # 判断是否有中国 IP（优先二级域名 IP）
@@ -354,26 +339,6 @@ class DomainChecker:
         except Exception as e:
             logger.error(f"生成建议失败: {e}")
             return "无法生成建议"
-    
-    def should_add_directly(self, check_result: Dict[str, Any]) -> bool:
-        """判断是否应该直接添加（无需用户确认）"""
-        try:
-            if check_result.get("error") or check_result.get("lookup_status") != "ok":
-                return False
-            domain_china = check_result["domain_china_status"]
-            second_level_china = check_result["second_level_china_status"]
-            ns_china = check_result["ns_china_status"]
-            
-            # 域名 IP 在中国大陆，或者 IP 不在中国但 NS 在中国，都直接添加
-            has_china_ip = domain_china or second_level_china
-            if has_china_ip:
-                return True
-            if not has_china_ip and ns_china:
-                return True
-            return False
-            
-        except Exception:
-            return False
     
     def should_reject(self, check_result: Dict[str, Any]) -> bool:
         """判断是否应该拒绝添加"""
@@ -403,7 +368,6 @@ class DomainChecker:
             
             # 安全获取值，提供默认值
             second_level_domain = check_result.get("second_level_domain")
-            normalized_domain = check_result.get("normalized_domain")
             domain_china = check_result.get("domain_china_status", False)
             second_level_china = check_result.get("second_level_china_status", False)
             ns_china = check_result.get("ns_china_status", False)
@@ -413,13 +377,10 @@ class DomainChecker:
             second_level_china = bool(second_level_china)
             ns_china = bool(ns_china)
             
-            # 始终使用二级域名
-            target_domain = second_level_domain if second_level_domain else normalized_domain
-            
             # 检查是否应该添加
             has_china_ip = domain_china or second_level_china
             if has_china_ip or ns_china:
-                return target_domain
+                return second_level_domain
             
             return None
             

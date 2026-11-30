@@ -37,7 +37,6 @@ jobs:
           pull_numbers=$(gh api --paginate --method GET "repos/$REPOSITORY/pulls" \
             -f state=open -f base="$BASE_BRANCH" -F per_page=100 \
             --jq '.[] | select(.user.login == "dependabot[bot]") | .number')
-          before_sha=$(gh api "repos/$REPOSITORY/git/ref/heads/$BASE_BRANCH" --jq '.object.sha')
           merged_files='[]'
           merged=0
           result=0
@@ -71,9 +70,7 @@ jobs:
           # Repository-token merges need an explicit follow-up workflow dispatch.
           if (( merged > 0 )); then
             gh workflow run codeql.yml --repo "$REPOSITORY" --ref "$BASE_BRANCH" || result=1
-            if jq -e true <<<"$merged_files" >/dev/null; then
-              gh workflow run 'docker-build.yml' --repo "$REPOSITORY" --ref "$BASE_BRANCH" || result=1
-            fi
+            gh workflow run 'docker-build.yml' --repo "$REPOSITORY" --ref "$BASE_BRANCH" || result=1
             if jq -e 'any(.[]; . as $path | reduce ([{"regex":"^\\.github/DOCKERHUB_DESCRIPTION\\.md$","include":true}][]) as $pattern (false; if ($path | test($pattern.regex)) then $pattern.include else . end))' <<<"$merged_files" >/dev/null; then
               gh workflow run 'sync-dockerhub-description.yml' --repo "$REPOSITORY" --ref "$BASE_BRANCH" || result=1
             fi

@@ -40,7 +40,8 @@ class DataManager:
     
     def __init__(self, config: Config):
         self.config = config
-        self.geosite_domains: Set[str] = set()
+        self.geosite_exact_domains: Set[str] = set()
+        self.geosite_suffixes: Set[str] = set()
         self.geosite_keywords: List[str] = []
         self.geosite_regex_patterns: List[Pattern[str]] = []
         self._data_lock = threading.RLock()
@@ -334,12 +335,13 @@ class DataManager:
                 return
             
             logger.info("加载 GeoSite 数据到内存...")
-            domains, keywords, regex_patterns, include_count = await asyncio.to_thread(
+            exact, suffixes, keywords, regex_patterns, include_count = await asyncio.to_thread(
                 self._parse_geosite_file
             )
             
             with self._data_lock:
-                self.geosite_domains = domains
+                self.geosite_exact_domains = exact
+                self.geosite_suffixes = suffixes
                 self.geosite_keywords = keywords
                 self.geosite_regex_patterns = regex_patterns
                 if stamp:
@@ -348,7 +350,7 @@ class DataManager:
             
             logger.info(
                 "GeoSite 数据加载完成，域名: {}, 关键字: {}, 正则: {}, include: {}",
-                len(domains),
+                len(exact) + len(suffixes),
                 len(keywords),
                 len(regex_patterns),
                 include_count
@@ -375,9 +377,10 @@ class DataManager:
 
     def _parse_geosite_file(
         self,
-    ) -> tuple[Set[str], List[str], List[Pattern[str]], int]:
+    ) -> tuple[Set[str], Set[str], List[str], List[Pattern[str]], int]:
         """Parse the potentially large GeoSite file outside the event loop."""
-        domains: Set[str] = set()
+        exact: Set[str] = set()
+        suffixes: Set[str] = set()
         keywords: List[str] = []
         regex_patterns: List[Pattern[str]] = []
         include_count = 0
@@ -388,9 +391,11 @@ class DataManager:
                 if line and not line.startswith("#"):
                     domain = ""
                     if line.startswith("full:"):
-                        domain = line[5:]
+                        hostname = line[5:].strip().lower()
+                        if hostname:
+                            exact.add(hostname)
                     elif line.startswith("domain:"):
-                        domain = line[7:]
+                        domain = line[7:].strip()
                     elif line.startswith("keyword:"):
                         keyword = line[8:].strip()
                         if keyword:
@@ -415,12 +420,12 @@ class DataManager:
                         domain = line
 
                     if domain:
-                        domains.add(domain.lower())
+                        suffixes.add(domain.lower())
 
                 if line_num % 10000 == 0:
                     logger.info("已处理 {} 行 GeoSite 数据", line_num)
 
-        return domains, keywords, regex_patterns, include_count
+        return exact, suffixes, keywords, regex_patterns, include_count
     
     async def is_domain_in_geosite(self, domain: str) -> bool:
         """检查域名是否在 GeoSite 中"""
@@ -436,12 +441,13 @@ class DataManager:
             METRICS.inc("geosite.cache.miss")
 
             with self._data_lock:
-                domain_set = self.geosite_domains
+                exact = self.geosite_exact_domains
+                suffixes = self.geosite_suffixes
                 keywords = self.geosite_keywords
                 regex_patterns = self.geosite_regex_patterns
             
             # 1. 直接检查完整域名
-            if domain in domain_set:
+            if domain in exact or domain in suffixes:
                 self._geosite_cache.set(domain, True)
                 return True
             
@@ -450,7 +456,7 @@ class DataManager:
             parts = domain.split('.')
             for i in range(1, len(parts)):
                 parent_domain = '.'.join(parts[i:])
-                if parent_domain in domain_set:
+                if parent_domain in suffixes:
                     self._geosite_cache.set(domain, True)
                     return True
 

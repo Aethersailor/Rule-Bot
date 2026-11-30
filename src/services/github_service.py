@@ -14,7 +14,7 @@ from github import Auth, Github, GithubException, InputGitAuthor
 
 from ..config import Config
 from ..utils.cache import TTLCache
-from ..utils.domain_utils import normalize_domain
+from ..utils.domain_utils import extract_second_level_domain_for_rules
 from ..utils.input_safety import sanitize_identity, validate_single_line_text
 from ..utils.metrics import METRICS
 from ..utils.privacy import log_reference
@@ -72,17 +72,9 @@ class GitHubService:
         """Parse a rule file once for duplicate checks and statistics."""
         rule_index: Dict[str, list] = {}
         rule_count = 0
-        comment_count = 0
-        total_lines = 0
 
         for line_num, raw_line in enumerate(io.StringIO(content), 1):
-            total_lines += 1
             line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith('#'):
-                comment_count += 1
-                continue
             if not line.startswith('DOMAIN-SUFFIX,'):
                 continue
 
@@ -97,8 +89,6 @@ class GitHubService:
         return {
             "rule_index": rule_index,
             "rule_count": rule_count,
-            "comment_count": comment_count,
-            "total_lines": total_lines,
         }
 
     async def _get_rule_analysis(
@@ -145,11 +135,7 @@ class GitHubService:
         """Retry a transient startup connection failure without a restart."""
         if self.repo is not None:
             return True
-        lock = getattr(self, "_repo_lock", None)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._repo_lock = lock
-        async with lock:
+        async with self._repo_lock:
             if self.repo is None:
                 await asyncio.to_thread(self._initialize_repo)
         return self.repo is not None
@@ -307,9 +293,9 @@ class GitHubService:
         """添加域名到规则文件"""
         commit_attempted = False
         try:
-            normalized_domain = normalize_domain(domain)
+            normalized_domain = extract_second_level_domain_for_rules(domain)
             if not normalized_domain or normalized_domain != domain.strip().lower():
-                return {"success": False, "error": "无效或不安全的域名格式"}
+                return {"success": False, "error": "写入目标必须是允许添加的可注册域名"}
             domain = normalized_domain
             user_name = sanitize_identity(user_name)
             description = validate_single_line_text(description, 20)
@@ -355,19 +341,11 @@ class GitHubService:
                     lines = content.split('\n')
                     insert_index = -1
                     
-                    # 验证参数
-                    if not domain or not isinstance(domain, str) or len(domain.strip()) == 0:
-                        return None, f"无效的域名格式: {domain}"
-                    
-                    if not user_name or not isinstance(user_name, str) or len(user_name.strip()) == 0:
-                        return None, f"无效的用户名格式: {user_name}"
-
-                    domain_lower = domain.strip().lower()
                     for line in lines:
                         check_line = line.strip()
                         if check_line.startswith('DOMAIN-SUFFIX,'):
                             rule_domain = check_line[14:].strip().lower()
-                            if rule_domain == domain_lower:
+                            if rule_domain == domain:
                                 return None, f"域名已存在于规则文件中: {domain}"
                     
                     for i, line in enumerate(lines):
@@ -428,25 +406,21 @@ class GitHubService:
                         )
                     else:
                         commit_title = f"feat(rules): add direct domain {domain} by Telegram Bot (Telegram user: {user_name})"
-                    commit_body = description if description else ""
                     full_commit_message = commit_title
-                    if commit_body and commit_body.strip():
-                        full_commit_message += f"\n\n{commit_body}"
+                    if description:
+                        full_commit_message += f"\n\n{description}"
                         
                     return (new_content, full_commit_message), None
 
                 result, error = await asyncio.to_thread(_prepare_update)
                 if error:
                     logger.error(
-                        "规则写入准备失败，domain_ref={}，reason={}",
+                        "规则写入准备失败，domain_ref={}，reason=already_exists",
                         log_reference(domain),
-                        "already_exists"
-                        if error.startswith("域名已存在于规则文件中:")
-                        else "invalid_metadata",
                     )
                     return {
                         "success": False,
-                        "already_exists": error.startswith("域名已存在于规则文件中:"),
+                        "already_exists": True,
                         "error": error,
                     }
 
@@ -515,12 +489,9 @@ class GitHubService:
                     "success": True,
                     "domain": domain,
                     "file_path": file_path,
-                    "commit_message": full_commit_message,
                     "commit_sha": commit_sha,
                     "commit_url": commit_url
                 }
-
-            return {"success": False, "error": "GitHub 更新冲突，多次重试失败"}
 
         except ValueError as e:
             logger.warning("拒绝不安全的规则元数据: {}", e)
@@ -577,12 +548,7 @@ class GitHubService:
                 file_data.get("sha"),
             )
             
-            return {
-                "file_path": file_path,
-                "total_lines": analysis["total_lines"],
-                "rule_count": analysis["rule_count"],
-                "comment_count": analysis["comment_count"]
-            }
+            return {"rule_count": analysis["rule_count"]}
             
         except Exception as e:
             logger.error(f"获取文件统计失败: {e}")

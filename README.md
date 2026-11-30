@@ -96,7 +96,7 @@ Send `/start` to open the main menu. You can also use the following commands dir
 | `/id` | View your Telegram user ID |
 | `/skip` | Skip the explanation when adding a rule and continue with the submission |
 
-The add workflow normalizes the domain first, then checks `.cn` handling, the target rule file, `GEOSITE:CN`, DNS, NS, and GeoIP. The workflow can continue if the target domain's IP address is in mainland China. When the mainland China signal comes only from NS records, the result must pass checks using multiple resolvers and two GeoIP datasets, and meet the name-server quorum requirement. A match on a single NS IP address does not trigger an addition. Only eligible domains reach the confirmation step. After a successful submission, the bot returns the rule file path and a link to the GitHub commit.
+The add workflow normalizes the domain first, then checks `.cn` handling, the target rule file, `GEOSITE:CN`, DNS, NS, and GeoIP. The workflow can continue if the target domain's IP address is in mainland China. When the mainland China signal comes only from NS records, the result must pass checks using multiple resolvers and two GeoIP datasets, and meet the name-server quorum requirement. A match on a single NS IP address does not trigger an addition. Only eligible domains reach the confirmation step. After a successful submission, the bot shows the rule it added and links to the GitHub commit.
 
 ### Group Membership Requirements
 

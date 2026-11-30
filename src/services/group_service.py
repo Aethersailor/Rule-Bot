@@ -149,8 +149,6 @@ class GroupService:
         domain: str,
         commit_sha: str = "",
         commit_url: str = "",
-        repo_path: str = "",
-        rule_path: str = "",
         user_name: str = "",
     ) -> bool:
         """Best-effort broadcast that never changes the core add result."""
@@ -165,11 +163,8 @@ class GroupService:
         message = "📣 *直连规则已更新*\n\n"
         message += "🧾 *已写入规则*\n"
         message += f"`DOMAIN-SUFFIX,{safe_domain}`"
-        details = []
         if user_name:
-            details.append(f"👤 提交者：{self._escape_markdown(user_name)}")
-        if details:
-            message += f"\n\n{'\n'.join(details)}"
+            message += f"\n\n👤 提交者：{self._escape_markdown(user_name)}"
 
         reply_markup = None
         if commit_url:

@@ -30,7 +30,7 @@ from ..services.domain_checker import DomainChecker
 from ..services.group_service import GroupService
 from ..services.rule_bot_client_token_service import RuleBotClientTokenService
 from ..services.deferred_domain_service import DeferredDomainService
-from ..utils.domain_utils import normalize_domain, extract_second_level_domain, extract_second_level_domain_for_rules, is_cn_domain
+from ..utils.domain_utils import normalize_domain, extract_second_level_domain_for_rules, is_cn_domain
 from ..utils.privacy import log_reference
 from ..utils.input_safety import validate_single_line_text
 
@@ -145,9 +145,7 @@ class HandlerManager:
                 domain,
                 add_result.get("commit_sha", ""),
                 add_result.get("commit_url", ""),
-                getattr(self.config, "GITHUB_REPO", ""),
-                add_result.get("file_path", ""),
-                user_name,
+                user_name=user_name,
             )
         except Exception as e:
             logger.warning("群组播报调用异常，不影响私聊添加结果: {}", e)
@@ -232,7 +230,7 @@ class HandlerManager:
             # 5. 获取目标域名并添加到 GitHub
             target_domain = self.domain_checker.get_target_domain_to_add(check_result)
             if not target_domain:
-                target_domain = domain
+                return {"success": False, "action": "rejected", "message": "无法提取可注册域名"}
             
             add_result = await self._add_domain_with_limit(
                 user_id,
@@ -664,9 +662,6 @@ class HandlerManager:
             visible.append(f"另有 {remaining} 项")
         return "\n".join(f"• {value}" for value in visible)
 
-    def _target_domain(self, domain: str, check_result: dict) -> str:
-        return self.domain_checker.get_target_domain_to_add(check_result) or domain
-
     def _submission_notice(self, user) -> str:
         identity = self._format_telegram_identity(user)
         lines = [
@@ -680,7 +675,7 @@ class HandlerManager:
 
     def _build_add_review_text(self, domain: str, check_result: dict, user) -> tuple[str, str]:
         """Build a conclusion-first review that names the exact rule to be written."""
-        target_domain = self._target_domain(domain, check_result)
+        target_domain = check_result["second_level_domain"]
         should_reject = self.domain_checker.should_reject(check_result)
         conclusion = (
             "⛔ *暂不符合添加条件*"
@@ -982,7 +977,7 @@ class HandlerManager:
         try:
             github_stats = await self.github_service.get_file_stats()
             direct_rule_count = github_stats.get("rule_count") if "error" not in github_stats else None
-            geosite_count = len(self.data_manager.geosite_domains)
+            geosite_count = len(self.data_manager.geosite_exact_domains) + len(self.data_manager.geosite_suffixes)
             direct_text = (
                 f"{direct_rule_count:,}"
                 if isinstance(direct_rule_count, int)
@@ -1546,8 +1541,8 @@ class HandlerManager:
                 await self._handle_add_domain_callback(query, user_id, data)
             elif data.startswith("confirm_add|"):
                 await self._handle_confirm_add_callback(query, user_id, data)
-            elif data == "skip_description":
-                await self._handle_skip_description(query, user_id)
+            elif data.startswith("skip_description|"):
+                await self._handle_skip_description(query, user_id, data.split("|", 1)[1])
             elif is_admin_force_callback:
                 await self._handle_admin_force_add_callback(query, user_id, data)
             else:
@@ -2142,6 +2137,8 @@ class HandlerManager:
                 conclusion = "✅ *已被直连规则覆盖*"
             elif check_failed:
                 conclusion = "❌ *域名检查失败*"
+            elif not check_result["second_level_domain"]:
+                conclusion = "ℹ️ *无法提取可注册域名，不能添加规则*"
             elif github_unavailable and has_china_signal:
                 conclusion = "⚠️ *检测到中国大陆信号*"
             elif github_unavailable:
@@ -2172,6 +2169,7 @@ class HandlerManager:
                 and not in_geosite
                 and not check_failed
                 and has_china_signal
+                and check_result["second_level_domain"]
             ):
                 token = self.create_pending_action(user_id, "add_domain", domain=domain)
                 add_callback = f"add_domain|{token}"
@@ -2297,39 +2295,21 @@ class HandlerManager:
             # 提取二级域名用于添加规则
             domain = extract_second_level_domain_for_rules(domain_input)
             if not domain:
-                if normalized_input and is_cn_domain(normalized_input):
-                    keyboard = [
-                        [InlineKeyboardButton("🔍 查询其他域名", callback_data="query_domain")],
-                        [InlineKeyboardButton("➕ 添加其他域名", callback_data="add_direct_rule")],
-                        [InlineKeyboardButton("🏠 返回首页", callback_data="main_menu")]
-                    ]
-                    reply_markup = InlineKeyboardMarkup(keyboard)
-                    
-                    await processing_msg.edit_text(
-                        "ℹ️ *.cn 域名已默认直连*\n\n"
-                        "🧾 *已检查域名*\n"
-                        f"`{normalized_input}`\n\n"
-                        "🇨🇳 `.cn` 域名已由现有策略默认直连，\n"
-                        "无需再次写入公开规则库。",
-                        reply_markup=reply_markup,
-                        parse_mode='Markdown'
-                    )
-                else:
-                    await processing_msg.edit_text(
-                        "⚠️ *无法识别域名*\n\n"
-                        "📝 请发送有效域名或包含域名的 URL，\n"
-                        "并检查输入中是否存在多余字符。",
-                        reply_markup=self._recovery_keyboard(
-                            "add_direct_rule", "➕ 重新输入"
-                        ),
-                        parse_mode="Markdown",
-                    )
+                await processing_msg.edit_text(
+                    "⚠️ *无法识别域名*\n\n"
+                    "📝 请发送有效域名或包含域名的 URL，\n"
+                    "并检查输入中是否存在多余字符。",
+                    reply_markup=self._recovery_keyboard(
+                        "add_direct_rule", "➕ 重新输入"
+                    ),
+                    parse_mode="Markdown",
+                )
                 # 保持添加模式，便于继续输入域名
                 self.set_user_state(user_id, "waiting_add_domain")
                 return
             
             # 显示提取的可注册域名信息
-            if domain != normalize_domain(domain_input):
+            if domain != normalized_input:
                 await processing_msg.edit_text(
                     "🔍 *已提取可注册域名*\n\n"
                     "🧾 *后续检查对象*\n"
@@ -2354,7 +2334,6 @@ class HandlerManager:
                     parse_mode="Markdown",
                 )
                 return
-            second_level = extract_second_level_domain(domain)
             
             if github_result.get("exists"):
                 result_text = "ℹ️ *规则已存在，无需添加*\n\n"
@@ -2372,39 +2351,6 @@ class HandlerManager:
                 await processing_msg.edit_text(result_text, reply_markup=reply_markup, parse_mode='Markdown')
                 self.set_user_state(user_id, "waiting_add_domain")
                 return
-            
-            # 检查可注册域名规则
-            if second_level and second_level != domain:
-                second_level_result = await self.github_service.check_domain_in_rules(second_level)
-                if second_level_result.get("error"):
-                    await processing_msg.edit_text(
-                        "❌ *暂时无法读取 GitHub 规则*\n\n"
-                        "🛡️ 本次操作未提交或修改任何规则。\n"
-                        "请稍后重试。",
-                        reply_markup=self._recovery_keyboard(
-                            "add_direct_rule", "➕ 重新检查"
-                        ),
-                        parse_mode="Markdown",
-                    )
-                    return
-                if second_level_result.get("exists"):
-                    result_text = "ℹ️ *可注册域名已在规则中*\n\n"
-                    result_text += f"🔎 输入域名：`{domain}`\n"
-                    result_text += f"🧾 可注册域名：`{second_level}`\n\n"
-                    result_text += "📚 *匹配规则*\n"
-                    result_text += self._format_rule_matches(
-                        second_level_result.get("matches", [])
-                    )
-                    
-                    keyboard = [
-                        [InlineKeyboardButton("➕ 添加其他域名", callback_data="add_direct_rule")],
-                        [InlineKeyboardButton("🏠 返回首页", callback_data="main_menu")]
-                    ]
-                    reply_markup = InlineKeyboardMarkup(keyboard)
-                    
-                    await processing_msg.edit_text(result_text, reply_markup=reply_markup, parse_mode='Markdown')
-                    self.set_user_state(user_id, "waiting_add_domain")
-                    return
             
             # 检查GeoSite
             in_geosite = await self.data_manager.is_domain_in_geosite(domain)
@@ -2441,10 +2387,7 @@ class HandlerManager:
                 return
             
             # 保存检查结果到用户状态
-            self.set_user_state(user_id, "domain_checked", {
-                "domain": domain,
-                "check_result": check_result
-            })
+            self.set_user_state(user_id, "domain_checked")
             
             result_text, target_domain = self._build_add_review_text(
                 domain, check_result, update.effective_user
@@ -2454,18 +2397,16 @@ class HandlerManager:
             keyboard = []
             
             should_reject = self.domain_checker.should_reject(check_result)
-            if self.domain_checker.should_add_directly(check_result):
+            if not should_reject:
                 # 符合条件，提供添加选项
                 token = self.create_pending_action(
                     user_id,
                     "confirm_add",
-                    domain=domain,
                     target_domain=target_domain,
-                    check_result=check_result,
                 )
                 keyboard.append([InlineKeyboardButton("✅ 确认公开提交", callback_data=f"confirm_add|yes|{token}")])
                 keyboard.append([InlineKeyboardButton("↩️ 取消", callback_data=f"confirm_add|no|{token}")])
-            elif should_reject:
+            else:
                 # 不符合条件，拒绝添加
                 if self.is_admin(user_id):
                     result_text += (
@@ -2479,17 +2420,6 @@ class HandlerManager:
                         )
                     ])
                 keyboard.append([InlineKeyboardButton("➕ 添加其他域名", callback_data="add_direct_rule")])
-            else:
-                # 默认情况（理论上不会到这里）
-                token = self.create_pending_action(
-                    user_id,
-                    "confirm_add",
-                    domain=domain,
-                    target_domain=target_domain,
-                    check_result=check_result,
-                )
-                keyboard.append([InlineKeyboardButton("✅ 确认公开提交", callback_data=f"confirm_add|yes|{token}")])
-                keyboard.append([InlineKeyboardButton("↩️ 取消", callback_data=f"confirm_add|no|{token}")])
 
             keyboard.append([InlineKeyboardButton("🏠 返回首页", callback_data="main_menu")])
 
@@ -2551,10 +2481,7 @@ class HandlerManager:
                 return
             
             # 保存检查结果
-            self.set_user_state(user_id, "domain_checked", {
-                "domain": domain,
-                "check_result": check_result
-            })
+            self.set_user_state(user_id, "domain_checked")
             
             result_text, target_domain = self._build_add_review_text(
                 domain, check_result, query.from_user
@@ -2568,9 +2495,7 @@ class HandlerManager:
                 confirm_token = self.create_pending_action(
                     user_id,
                     "confirm_add",
-                    domain=domain,
                     target_domain=target_domain,
-                    check_result=check_result,
                 )
                 keyboard.append([InlineKeyboardButton("✅ 确认公开提交", callback_data=f"confirm_add|yes|{confirm_token}")])
                 keyboard.append([InlineKeyboardButton("↩️ 取消", callback_data=f"confirm_add|no|{confirm_token}")])
@@ -2785,24 +2710,6 @@ class HandlerManager:
                 )
                 return
 
-            if is_cn_domain(domain):
-                await query.edit_message_text(
-                    group_next(
-                        "ℹ️ *.cn 域名已默认直连*\n\n"
-                        "🧾 *已检查域名*\n"
-                        f"`{domain}`\n\n"
-                        "🇨🇳 `.cn` 域名已由现有策略默认直连，\n"
-                        "无需再次写入公开规则库。"
-                    ),
-                    reply_markup=page_markup(
-                        self._recovery_keyboard(
-                            "add_direct_rule", "➕ 添加其他域名"
-                        )
-                    ),
-                    parse_mode='Markdown'
-                )
-                return
-
             # 检查用户添加频率限制
             can_add, _ = self.check_user_add_limit(user_id)
             if not can_add:
@@ -2897,7 +2804,7 @@ class HandlerManager:
                 )
                 return
 
-            target_domain = self.domain_checker.get_target_domain_to_add(check_result) or domain
+            target_domain = domain
             username = self._raw_telegram_identity(query.from_user)
 
             write_attempted = True
@@ -3034,8 +2941,8 @@ class HandlerManager:
                 return
 
             # 确认添加
-            domain = domain_data.get("domain")
-            if not domain:
+            target_domain = domain_data.get("target_domain")
+            if not target_domain:
                 await query.edit_message_text(
                     "⌛ *域名数据已失效*\n\n"
                     "🛡️ 本次操作尚未提交或修改任何规则。",
@@ -3046,22 +2953,13 @@ class HandlerManager:
                 )
                 return
 
-            target_domain = domain_data.get("target_domain") or self._target_domain(
-                domain, domain_data.get("check_result", {})
-            )
-            
             # 询问说明
+            domain_data["skip_token"] = token
             self.set_user_state(user_id, "waiting_description", domain_data)
-            
-            keyboard = [
-                [InlineKeyboardButton("⏭️ 不填说明，直接提交", callback_data="skip_description")],
-                [InlineKeyboardButton("↩️ 取消", callback_data="main_menu")],
-            ]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-            
+
             await query.edit_message_text(
                 self._build_description_prompt_text(target_domain, query.from_user),
-                reply_markup=reply_markup,
+                reply_markup=self._description_keyboard(token),
                 parse_mode='Markdown'
             )
             
@@ -3074,8 +2972,21 @@ class HandlerManager:
                 ),
             )
     
-    async def _handle_skip_description(self, query, user_id: int):
-        """处理跳过说明"""
+    @staticmethod
+    def _description_keyboard(token: str) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("⏭️ 不填说明，直接提交", callback_data=f"skip_description|{token}")],
+            [InlineKeyboardButton("↩️ 取消", callback_data="main_menu")],
+        ])
+
+    async def _handle_skip_description(self, query, user_id: int, token: str):
+        state = self.get_user_state(user_id)
+        if state["state"] != "waiting_description" or token != state["data"].get("skip_token"):
+            await query.edit_message_text(
+                "⌛ *操作已过期*\n\n请使用当前确认消息中的按钮。",
+                parse_mode="Markdown",
+            )
+            return
         await self._add_domain_to_github(query, user_id, "")
     
     async def _handle_description_input(self, update: Update, description: str, user_id: int):
@@ -3085,11 +2996,7 @@ class HandlerManager:
             is_valid, processed_description = self.validate_description(description)
             
             if not is_valid:
-                keyboard = [
-                    [InlineKeyboardButton("⏭️ 不填说明，直接提交", callback_data="skip_description")],
-                    [InlineKeyboardButton("↩️ 取消", callback_data="main_menu")],
-                ]
-                reply_markup = InlineKeyboardMarkup(keyboard)
+                data = self.get_user_state(user_id)["data"]
                 
                 await update.message.reply_text(
                     "⚠️ *说明不符合要求*\n\n"
@@ -3097,7 +3004,7 @@ class HandlerManager:
                     f"最多 {self.MAX_DESCRIPTION_LENGTH} 个字符，且只能有一行。\n"
                     f"📏 当前输入：{len(description)} 个字符。\n\n"
                     "请重新输入符合要求的说明，或直接选择跳过。",
-                    reply_markup=reply_markup,
+                    reply_markup=self._description_keyboard(data["skip_token"]),
                     parse_mode='Markdown'
                 )
                 return
@@ -3123,12 +3030,8 @@ class HandlerManager:
         result_text = ""
         try:
             user_state = self.get_user_state(user_id)
-            domain_data = user_state.get("data", {})
-            
-            domain = domain_data.get("domain")
-            check_result = domain_data.get("check_result")
-            
-            if not domain or not check_result:
+            target_domain = user_state["data"].get("target_domain")
+            if user_state["state"] != "waiting_description" or not target_domain:
                 await query.edit_message_text(
                     "⌛ *操作数据已失效*\n\n"
                     "🛡️ 本次操作尚未提交或修改任何规则。",
@@ -3139,19 +3042,7 @@ class HandlerManager:
                 )
                 return
             
-            # 获取要添加的目标域名
-            logger.debug(
-                "准备获取目标域名，domain_ref={}，检查详情不写入日志",
-                log_reference(domain),
-            )
-            target_domain = self.domain_checker.get_target_domain_to_add(check_result)
-            if not target_domain:
-                target_domain = domain
-                logger.warning(
-                    "无法获取目标域名，使用原始域名，domain_ref={}",
-                    log_reference(domain),
-                )
-            
+            self.set_user_state(user_id, "waiting_add_domain")
             # 获取用户名
             username = self._raw_telegram_identity(query.from_user)
             
@@ -3246,12 +3137,8 @@ class HandlerManager:
         result_text = ""
         try:
             user_state = self.get_user_state(user_id)
-            domain_data = user_state.get("data", {})
-            
-            domain = domain_data.get("domain")
-            check_result = domain_data.get("check_result")
-            
-            if not domain or not check_result:
+            target_domain = user_state["data"].get("target_domain")
+            if user_state["state"] != "waiting_description" or not target_domain:
                 await message.reply_text(
                     "⌛ *操作数据已失效*\n\n"
                     "🛡️ 本次操作尚未提交或修改任何规则。",
@@ -3262,11 +3149,7 @@ class HandlerManager:
                 )
                 return
             
-            # 获取要添加的目标域名
-            target_domain = self.domain_checker.get_target_domain_to_add(check_result)
-            if not target_domain:
-                target_domain = domain
-            
+            self.set_user_state(user_id, "waiting_add_domain")
             # 显示添加中消息
             processing_msg = await message.reply_text("⏳ 正在公开提交至 GitHub…")
             

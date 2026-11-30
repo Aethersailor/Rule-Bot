@@ -183,7 +183,7 @@ class FormattingTests(unittest.TestCase):
         text = r"C:\rules\file (中国) | A+B-C! #1 ~x {test}=ok"
         self.assertEqual(manager().escape_markdown(text), text)
         self.assertEqual(GroupService._escape_markdown(text), text)
-        group = GroupHandler(config(), None, manager())
+        group = GroupHandler(config(), manager())
         self.assertEqual(group._escape_detail(text), text)
 
     def test_legacy_markup_characters_are_still_escaped(self):

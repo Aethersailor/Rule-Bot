@@ -27,10 +27,6 @@ def extract_domain(url_or_domain: str) -> Optional[str]:
             # 其他协议
             domain = domain.split('://', 1)[1].split('/')[0]
         
-        # 移除www前缀（如果存在）
-        if domain.startswith('www.'):
-            domain = domain[4:]
-        
         # 移除端口号
         if ':' in domain:
             domain = domain.split(':')[0]
@@ -56,7 +52,12 @@ def extract_domain(url_or_domain: str) -> Optional[str]:
         # 验证域名格式
         if not is_valid_domain(domain):
             return None
-        
+
+        # www can itself be the registrable label, as in www.co.uk or www.ck.
+        if domain.startswith("www."):
+            registrable = extract_second_level_domain(domain)
+            if registrable and domain != registrable:
+                domain = domain[4:]
         return domain
         
     except Exception:
@@ -119,15 +120,7 @@ def extract_second_level_domain_for_rules(url_or_domain: str) -> Optional[str]:
             return None  # .cn域名不允许添加
         
         # 提取二级域名
-        second_level = extract_second_level_domain(domain)
-        if not second_level:
-            return None
-        
-        # 再次检查二级域名是否为.cn
-        if second_level.endswith('.cn'):
-            return None  # .cn域名不允许添加
-        
-        return second_level
+        return extract_second_level_domain(domain)
         
     except Exception:
         return None

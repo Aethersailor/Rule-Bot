@@ -101,11 +101,6 @@ class GeoIPService:
         except geoip2.errors.AddressNotFoundError:
             return None
 
-    def is_strict_china_ip(self, ip: str) -> bool:
-        """Require both the multi-source view and GeoLite2 baseline to say CN."""
-        location = self.get_location_info(ip)
-        return bool(location.get("strict_is_china"))
-    
     def _fallback_china_check(self, ip: str) -> Optional[str]:
         """备用方案：使用中国 IPv4 CIDR 列表检查"""
         try:
@@ -302,11 +297,8 @@ class GeoIPService:
             }
             
             result = {
-                "ip": ip,
-                "country_code": country_code,
                 "country_name": country_name or country_names.get(country_code, "未知"),
                 "is_china": country_code == "CN" if country_code else False,
-                "baseline_country_code": baseline_country_code,
                 "strict_is_china": (
                     country_code == "CN" and baseline_country_code == "CN"
                 ),
@@ -318,11 +310,8 @@ class GeoIPService:
         except Exception as e:
             logger.error(f"获取 IP 位置信息失败: {e}")
             result = {
-                "ip": ip,
-                "country_code": None,
                 "country_name": "未知",
                 "is_china": False,
-                "baseline_country_code": None,
                 "strict_is_china": False,
             }
             if self._location_cache is not None:

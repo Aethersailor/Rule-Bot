@@ -491,9 +491,6 @@ class DNSService:
                             if result:
                                 return result
                             # 如果解析结果为空但状态码200，可能是没有该记录，不一定是错误，但也重试一下
-                        else:
-                            # logger.warning(f"{server_name} HTTP error: {response.status}")
-                            pass
                             
             except asyncio.CancelledError:
                 raise # 允许被取消

@@ -55,17 +55,6 @@ class RuleBot:
         if self.rule_bot_client_api:
             await self.rule_bot_client_api.stop()
             self.rule_bot_client_api = None
-        if self.handler_manager:
-            await self.handler_manager.stop()
-        if self._metrics_task:
-            await EXPORTER.stop()
-        if self._heartbeat_task:
-            self._heartbeat_task.cancel()
-            try:
-                await self._heartbeat_task
-            except asyncio.CancelledError:
-                logger.debug("心跳任务已取消")
-            self._heartbeat_task = None
         if self.app:
             try:
                 if self.app.updater and self.app.updater.running:
@@ -78,10 +67,20 @@ class RuleBot:
             except Exception as e:
                 logger.debug(f"停止 app 失败: {e}")
             try:
-                if self.app.initialized:
-                    await self.app.shutdown()
+                await self.app.shutdown()
             except Exception as e:
                 logger.debug(f"关闭 app 失败: {e}")
+        if self.handler_manager:
+            await self.handler_manager.stop()
+        if self._metrics_task:
+            await EXPORTER.stop()
+        if self._heartbeat_task:
+            self._heartbeat_task.cancel()
+            try:
+                await self._heartbeat_task
+            except asyncio.CancelledError:
+                logger.debug("心跳任务已取消")
+            self._heartbeat_task = None
         if self.data_manager:
             await self.data_manager.close()
         try:
@@ -112,7 +111,7 @@ class RuleBot:
                 )
             
             # 初始化群组处理器
-            self.group_handler = GroupHandler(self.config, self.data_manager, self.handler_manager)
+            self.group_handler = GroupHandler(self.config, self.handler_manager)
             
             # 注册处理器
             self._register_handlers()
@@ -120,35 +119,26 @@ class RuleBot:
             # 启动轮询
             logger.info("机器人启动成功，开始轮询...")
 
-            async with self.app:
-                await self.handler_manager.start()  # 显式启动服务（如 DNS Session）
-                if self.rule_bot_client_api:
-                    await self.rule_bot_client_api.start()
-                try:
-                    await self.app.bot.set_my_commands(self._build_bot_commands())
-                except Exception as e:
-                    logger.warning("Telegram 命令菜单更新失败，不影响机器人启动: {}", e)
-                await self.app.start()
-                self._metrics_task = EXPORTER.start()
-                await self.app.updater.start_polling(
-                    timeout=30,
-                    bootstrap_retries=5,
-                    allowed_updates=["message", "callback_query"],
-                    drop_pending_updates=False,
-                    error_callback=self._polling_error_handler,
-                )
-                self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
-                try:
-                    # 保持运行
-                    await (stop_event or asyncio.Event()).wait()
-                finally:
-                    # Application's context manager performs shutdown only
-                    # after the updater and application have stopped.
-                    if self.app.updater and self.app.updater.running:
-                        await self.app.updater.stop()
-                    if self.app.running:
-                        await self.app.stop()
-            
+            await self.app.initialize()
+            await self.handler_manager.start()  # 显式启动服务（如 DNS Session）
+            if self.rule_bot_client_api:
+                await self.rule_bot_client_api.start()
+            try:
+                await self.app.bot.set_my_commands(self._build_bot_commands())
+            except Exception as e:
+                logger.warning("Telegram 命令菜单更新失败，不影响机器人启动: {}", e)
+            await self.app.start()
+            self._metrics_task = EXPORTER.start()
+            await self.app.updater.start_polling(
+                timeout=30,
+                bootstrap_retries=5,
+                allowed_updates=["message", "callback_query"],
+                drop_pending_updates=False,
+                error_callback=self._polling_error_handler,
+            )
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+            await (stop_event or asyncio.Event()).wait()
+
         except Exception as e:
             logger.error(f"机器人启动失败: {e}")
             raise

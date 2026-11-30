@@ -5,7 +5,7 @@
 
 import re
 from typing import Optional
-from .domain_utils import normalize_domain, is_valid_domain, extract_second_level_domain_for_rules
+from .domain_utils import normalize_domain
 
 
 # URL 匹配正则表达式
@@ -39,36 +39,17 @@ def extract_first_valid_domain(text: str) -> Optional[str]:
     urls = URL_PATTERN.findall(text)
     for url in urls:
         domain = normalize_domain(url)
-        if domain and is_valid_domain(domain):
+        if domain:
             return domain
     
     # 2. 再尝试提取纯域名
     domain_matches = DOMAIN_PATTERN.findall(text)
     for domain in domain_matches:
         normalized = normalize_domain(domain)
-        if normalized and is_valid_domain(normalized):
+        if normalized:
             return normalized
     
     return None
-
-
-def extract_domain_for_rules(text: str) -> Optional[str]:
-    """提取用于添加规则的域名（二级域名）
-    
-    先提取域名，再转换为二级域名格式
-    
-    Args:
-        text: 输入文本
-        
-    Returns:
-        二级域名格式，如果无法提取则返回 None
-    """
-    domain = extract_first_valid_domain(text)
-    if not domain:
-        return None
-    
-    # 转换为二级域名（用于规则添加）
-    return extract_second_level_domain_for_rules(domain)
 
 
 def remove_bot_mention(text: str, bot_username: str) -> str:

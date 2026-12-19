@@ -48,20 +48,24 @@ class GroupHandler:
 
         hostname = self._extract_domain(message, username)
         if hostname and is_cn_domain(hostname):
-            await message.reply_text(f"{hostname} 属于 .cn 域名，默认直连，无需添加。")
+            await message.reply_text(
+                f"✅ 按当前规则，{hostname} 属于 .cn 域名，默认直连，无需添加。"
+            )
             return
         domain = extract_second_level_domain(hostname) if hostname else None
         if not domain:
             await message.reply_text(
-                f"请发送 @{username} example.com，也可以回复含域名的消息并 @{username}。"
+                "🔍 只想查询？请私聊我，直接发送域名。\n\n"
+                "⚠️ 本群用于添加规则。检查通过后，规则和你的署名会自动公开到 GitHub，无需再次确认。\n\n"
+                f"确定要添加时，发送 @{username} 加上域名，或回复含域名的消息并 @{username}。"
             )
             return
         service = self.handler_manager.submissions
         if not service.quota.remaining(user.id, service.TELEGRAM_LIMIT):
-            await message.reply_text("过去一小时的添加次数已用完，请稍后再试。")
+            await message.reply_text("⏳ 过去一小时的添加次数已用完，请稍后再试。")
             return
         progress = await views.Page(
-            f"<b>正在检查</b>　<code>{domain}</code>\n通过后将自动公开提交，署名 {views.display_name(user)}。"
+            f"🔍 <b>正在检查</b>　<code>{domain}</code>\n通过后将自动公开提交，署名 {views.display_name(user)}。"
         ).send(message)
         result = await service.check_and_add_domain_auto(
             domain, views.identity(user), user_id=user.id

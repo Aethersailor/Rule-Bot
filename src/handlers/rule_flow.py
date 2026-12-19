@@ -42,11 +42,18 @@ class RuleFlow:
         self.groups = groups
 
     def prompt(self, user_id: int, add: bool) -> Page:
+        remaining = self.service.quota.remaining(user_id, self.service.TELEGRAM_LIMIT)
+        if add and not remaining:
+            return self._limit_notice(user_id)
         self.screens.show(user_id, Screen(Step.ADD if add else Step.QUERY))
-        return views.prompt(
-            add,
-            self.service.github.cached_rule_count(),
-            self.service.quota.remaining(user_id, self.service.TELEGRAM_LIMIT),
+        return views.prompt(add, self.service.github.cached_rule_count(), remaining)
+
+    def _limit_notice(self, user_id: int) -> Page:
+        # Plain messages should immediately work as queries again.
+        self.screens.reset(user_id)
+        return Page(
+            "⏳ 过去一小时的添加次数已用完。直接发域名给我，仍然可以查询。",
+            InlineKeyboardMarkup([[QUERY, HOME]]),
         )
 
     def preview(self, screen: Screen, user, *, group_id: int | None = None) -> Page:
@@ -73,13 +80,13 @@ class RuleFlow:
         domain = normalize_domain(text)
         if not domain or len(text.split()) != 1:
             await Page(
-                "<b>请发送一个域名或网址</b>\n例如 <code>example.com</code> 或 <code>https://example.com/path</code>。",
-                InlineKeyboardMarkup([[HOME]]),
+                "💡 <b>没能识别这个域名</b>\n请检查拼写，一次只发一个域名或网址，比如 <code>shop.example.com</code>。",
+                InlineKeyboardMarkup([[views.GUIDE, HOME]]),
             ).send(message)
             return
         if is_cn_domain(domain):
             await Page(
-                f"<b>.cn 域名默认直连</b>\n<code>{escape(domain)}</code>\n\n无需添加规则。",
+                f"✅ <b>.cn 域名默认直连</b>\n<code>{escape(domain)}</code>\n\n按当前规则，无需再添加。设备上的实际连接方式取决于本地配置。",
                 InlineKeyboardMarkup([[QUERY, HOME]]),
             ).send(message)
             return
@@ -92,26 +99,27 @@ class RuleFlow:
             done, _ = await asyncio.wait([lookup], timeout=0.7)
             if not done:
                 try:
-                    progress = await message.reply_text(f"正在检查 {domain}…")
+                    progress = await message.reply_text(f"🔍 正在检查 {domain}…")
                 except TelegramError as exc:
                     logger.debug("发送检查进度失败: {}", type(exc).__name__)
         await lookup.result().deliver(message, progress)
 
     async def lookup(self, user, domain: str, add: bool) -> Page:
+        remaining = self.service.quota.remaining(user.id, self.service.TELEGRAM_LIMIT)
         if not add:
-            screen = views.query_screen(domain, *await self.service.query(domain))
+            screen = views.query_screen(
+                domain, *await self.service.query(domain), has_quota=remaining > 0
+            )
             self.screens.show(user.id, screen)
             return views.result_page(screen)
 
-        if not self.service.quota.remaining(user.id, self.service.TELEGRAM_LIMIT):
-            return Page(
-                "过去一小时的添加次数已用完，仍可查询域名。",
-                InlineKeyboardMarkup([[QUERY, HOME]]),
-            )
+        if not remaining:
+            return self._limit_notice(user.id)
         target = extract_second_level_domain_for_rules(domain)
         if not target:
             return Page(
-                "无法提取可注册域名，请检查拼写后重发。", InlineKeyboardMarkup([[HOME]])
+                "🔎 无法提取可注册域名，请检查拼写后重发。",
+                InlineKeyboardMarkup([[HOME]]),
             )
         review = await self.service.review(target)
         if review.decision == Decision.READY:
@@ -125,10 +133,16 @@ class RuleFlow:
             and user.id in self.config.ADMIN_USER_IDS
         ):
             screen = self.screens.show(user.id, Screen(Step.ADMIN, target))
-            rows.append([button("管理员添加…", f"force|{screen.token}")])
+            rows.append([button("🛡️ 管理员添加…", f"force|{screen.token}")])
         rows.append([ADD, HOME])
+        icon = {
+            Decision.RULES: "✅",
+            Decision.GEOSITE: "✅",
+            Decision.REJECTED: "ℹ️",
+            Decision.ERROR: "⚠️",
+        }[review.decision]
         return Page(
-            f"<code>{escape(target)}</code>\n\n{escape(review.message)}",
+            f"<code>{escape(target)}</code>\n\n{icon} {escape(review.message)}",
             InlineKeyboardMarkup(rows),
         )
 
@@ -137,7 +151,7 @@ class RuleFlow:
             if screen and screen.step == Step.NOTE:
                 self.screens.reset(message.from_user.id)
             await Page(
-                "当前没有待填写的说明。请先检查要添加的域名。",
+                "💡 当前没有待填写的说明。请先检查要添加的域名。",
                 InlineKeyboardMarkup([[ADD, HOME]]),
             ).send(message)
             return
@@ -170,7 +184,7 @@ class RuleFlow:
             if screen and not screen.accepts(token, *ACTIONS[action]):
                 screen = None
         if not screen:
-            await query.answer("按钮已过期或不属于你，请重新开始。", show_alert=True)
+            await query.answer("⏳ 按钮已过期或不属于你，请重新开始。", show_alert=True)
             return
         await query.answer()
 
@@ -202,7 +216,7 @@ class RuleFlow:
             if not group:
                 self.screens.reset(user.id)
             await Page(
-                "已取消，未提交规则。",
+                "↩️ 已取消，未提交规则。",
                 None if group else InlineKeyboardMarkup([[QUERY, ADD], [HOME]]),
             ).edit(query)
         elif action == "publish":
@@ -223,11 +237,11 @@ class RuleFlow:
             page = self.preview(
                 draft, user, group_id=query.message.chat.id if group else None
             )
-            await Page("署名已变化，请重新确认。\n\n" + page.text, page.markup).edit(
+            await Page("⚠️ 署名已变化，请重新确认。\n\n" + page.text, page.markup).edit(
                 query
             )
             return
-        await query.edit_message_text(f"正在核对并提交 {screen.domain}…")
+        await query.edit_message_text(f"⏳ 正在核对并提交 {screen.domain}…")
         result = await self.service.check_and_add_domain_auto(
             screen.domain,
             screen.author,

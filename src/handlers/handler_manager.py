@@ -3,7 +3,7 @@
 from contextlib import AsyncExitStack
 from functools import cached_property
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.helpers import escape_markdown
 
@@ -153,11 +153,7 @@ class HandlerManager:
             retry_keyboard = InlineKeyboardMarkup(
                 [
                     *retry_keyboard.inline_keyboard,
-                    [
-                        InlineKeyboardButton(
-                            "🔗 Rule-Bot Client", callback_data="rule_bot_client_access"
-                        )
-                    ],
+                    [views.CLIENT],
                 ]
             )
         if update.callback_query:
@@ -225,24 +221,24 @@ class HandlerManager:
             page = self.rules.prompt(user.id, add)
         elif command == "/cancel":
             page = Page(
-                "已结束当前操作。你可以直接发送域名查询。",
+                "↩️ 已取消。想查其他域名，直接发给我就好。",
                 views.menu_keyboard(self.config.RULE_BOT_CLIENT_COMMUNITY_API_ENABLED),
             )
         elif command == "/help":
             page = views.help_page(self.config)
         elif command == "/id":
             page = Page(
-                f"<b>Telegram 用户 ID</b>\n<code>{user.id}</code>\n{views.display_name(user)}",
+                f"🪪 <b>Telegram 用户 ID</b>\n<code>{user.id}</code>\n{views.display_name(user)}",
                 InlineKeyboardMarkup([[HOME]]),
             )
         elif command == "/delete":
             page = Page(
-                "当前仅支持查询和添加直连规则。",
+                "ℹ️ 当前仅支持查询和添加直连规则。",
                 InlineKeyboardMarkup([[QUERY, ADD], [HOME]]),
             )
         else:
             page = Page(
-                "没有找到这个命令。直接发送域名即可查询，或用 /help 查看帮助。",
+                "💡 没有找到这个命令。直接发送域名即可查询，或用 /help 查看帮助。",
                 views.menu_keyboard(self.config.RULE_BOT_CLIENT_COMMUNITY_API_ENABLED),
             )
         await page.send(message)
@@ -256,7 +252,7 @@ class HandlerManager:
         if not self.is_update_context_allowed(update) or not isinstance(
             query.data, str
         ):
-            await query.answer("此操作不可用。", show_alert=True)
+            await query.answer("ℹ️ 此操作不可用。", show_alert=True)
             return
         user_id = query.from_user.id
         action, _, token = query.data.partition("|")
@@ -266,7 +262,7 @@ class HandlerManager:
                 if action in ("force", "publish", "cancel"):
                     await self.rules.callback(query, action, token, group=True)
                 else:
-                    await query.answer("请重新 @机器人并附上域名。", show_alert=True)
+                    await query.answer("💡 请重新 @机器人并附上域名。", show_alert=True)
                 return
 
             # Credential management has a separate membership requirement.
@@ -290,12 +286,18 @@ class HandlerManager:
                 await self.rules.prompt(user_id, action == "add_direct_rule").edit(
                     query
                 )
-            elif action == "help":
+            elif action in ("guide", "help"):
                 self.conversations.reset(user_id)
-                await views.help_page(self.config).edit(query)
+                page = (
+                    views.guide_page()
+                    if action == "guide"
+                    else views.help_page(self.config)
+                )
+                await page.edit(query)
             else:
                 await Page(
-                    "此按钮已过期，请从首页重新开始。", InlineKeyboardMarkup([[HOME]])
+                    "⏳ 此按钮已过期，请从首页重新开始。",
+                    InlineKeyboardMarkup([[HOME]]),
                 ).edit(query)
         except BadRequest as exc:
             if "message is not modified" not in str(exc).lower():

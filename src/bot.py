@@ -54,7 +54,7 @@ class RuleBot:
         if message:
             try:
                 await message.reply_text(
-                    "未能完成本次操作。若刚才已确认提交，请先查询规则或查看 GitHub 记录。"
+                    "⚠️ 未能完成本次操作。如果刚才在添加规则，请先私聊我查询或查看 GitHub 记录，避免重复提交。"
                 )
             except TelegramError as exc:
                 logger.warning("发送操作提示失败: {}", type(exc).__name__)
@@ -155,13 +155,13 @@ class RuleBot:
     def _build_bot_commands() -> list[BotCommand]:
         """Commands exposed in Telegram's native menu; omit unavailable dead ends."""
         return [
-            BotCommand("start", "打开首页"),
-            BotCommand("query", "查询域名状态"),
-            BotCommand("add", "添加直连规则"),
-            BotCommand("help", "查看使用帮助"),
-            BotCommand("id", "查看 Telegram 用户 ID"),
-            BotCommand("skip", "跳过填写说明，返回预览"),
-            BotCommand("cancel", "取消当前操作"),
+            BotCommand("start", "🏠 打开首页"),
+            BotCommand("query", "🔍 查询域名状态"),
+            BotCommand("add", "➕ 添加直连规则"),
+            BotCommand("help", "⌨️ 查看常用命令和新手指南"),
+            BotCommand("id", "🪪 查看 Telegram 用户 ID"),
+            BotCommand("skip", "⏭️ 跳过填写说明，返回预览"),
+            BotCommand("cancel", "↩️ 取消当前操作"),
         ]
 
     def _register_handlers(self):

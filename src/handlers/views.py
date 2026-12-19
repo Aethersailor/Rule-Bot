@@ -16,11 +16,12 @@ def button(label: str, action: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(label, callback_data=action)
 
 
-HOME = button("返回首页", "main_menu")
-QUERY = button("查询域名", "query_domain")
-ADD = button("添加直连", "add_direct_rule")
-CLIENT = button("客户端接入", "rule_bot_client_access")
-HELP = button("使用帮助", "help")
+HOME = button("🏠 返回首页", "main_menu")
+QUERY = button("🔍 查询域名", "query_domain")
+ADD = button("➕ 添加直连", "add_direct_rule")
+CLIENT = button("🔌 客户端接入（可选）", "rule_bot_client_access")
+GUIDE = button("🧭 新手指南", "guide")
+HELP = button("⌨️ 常用命令", "help")
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,59 +71,86 @@ def menu_text(name: str, repo: str) -> str:
     repo = escape(repo.strip())
     return (
         f"👋 <b>欢迎使用 Rule-Bot，{name}！</b>\n\n"
-        "<b>查询直连状态</b>\n直接发送域名或网址，例如 <code>example.com</code>。\n\n"
-        "<b>添加直连规则</b>\n先检查域名，等你确认后再公开提交。\n\n"
-        f'<b>规则仓库</b>  <a href="https://github.com/{repo}">{repo}</a>'
+        "我能帮你查网站有没有直连规则。直连就是访问网站时不走代理。\n\n"
+        "🔍 <b>第一次用，先查一查</b>\n"
+        "直接发一个域名给我，比如 <code>example.com</code>。查询不会修改规则。\n\n"
+        "➕ <b>想补充规则？</b>\n"
+        "点「添加直连」发来域名。我会先检查，等你确认后再把规则和署名公开到 GitHub。\n\n"
+        f'📂 <b>规则仓库</b>  <a href="https://github.com/{repo}">{repo}</a>'
     )
 
 
 def menu_keyboard(community: bool) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[QUERY, ADD], [CLIENT, HELP] if community else [HELP]])
+    rows = [[QUERY, ADD], [GUIDE, HELP]]
+    if community:
+        rows.append([CLIENT])
+    return InlineKeyboardMarkup(rows)
+
+
+def guide_page() -> Page:
+    text = (
+        "🧭 <b>新手指南</b>\n"
+        "在这里发消息就能查，不用安装客户端，也不用申请 Token。\n\n"
+        "🔍 <b>发什么？</b>\n"
+        "假如你在访问 <code>https://shop.example.com/cart</code>，"
+        "只发 <code>shop.example.com</code> 就够了。请别发带登录信息的链接。\n\n"
+        "📖 <b>怎么看结果？</b>\n"
+        "✅ 已有规则覆盖，无需重复添加。\n"
+        "💡 可以继续检查时，点「检查并预览」看看要加哪条规则。\n"
+        "ℹ️ 暂不建议添加时，点「查看详情」了解原因。\n\n"
+        "📋 <b>为什么要看预览？</b>\n"
+        "如果提交的是主域名 <code>example.com</code>，"
+        "那么 <code>shop.example.com</code> 和 <code>mail.example.com</code> 都会匹配这条规则。"
+        "如果只想让其中一个直连，请点「取消」。\n\n"
+        "📱 机器人查的是规则库。你的设备是否直连，还取决于本地配置和规则顺序。"
+    )
+    return Page(text, InlineKeyboardMarkup([[QUERY, ADD], [HELP, HOME]]))
 
 
 def help_page(config) -> Page:
     text = (
-        "<b>使用帮助</b>\n\n"
-        "直接发送域名或网址即可查询。也可以在命令后加上域名。\n\n"
-        "<code>/query example.com</code>  查看规则和网络归属\n"
-        "<code>/add example.com</code>  预览要公开的规则\n\n"
-        "添加时可以填写说明。发送说明只会更新预览，点「确认公开提交」才会写入 GitHub。\n\n"
+        "⌨️ <b>常用命令</b>\n\n"
+        "直接发送域名即可查询。也可以在命令后加上域名。\n\n"
+        "🔍 <code>/query example.com</code>  查看规则和网络归属\n"
+        "➕ <code>/add example.com</code>  预览要公开的规则\n\n"
+        "💡 填写说明只会更新预览，点「确认公开提交」才会写入 GitHub。\n\n"
         "/skip  跳过说明，返回预览\n"
         "/cancel  放弃当前操作\n"
         "/id  查看账号 ID\n"
-        "/start  返回首页"
+        "/start  返回首页\n"
+        "/help  查看常用命令"
     )
     rows = [[QUERY, ADD]]
     if config.ALLOWED_GROUP_IDS:
-        text += "\n\n<b>已授权群聊</b>\n@机器人 并附上域名，符合条件时会直接公开提交。"
+        text += (
+            "\n\n👥 <b>已授权群聊</b>\n@机器人 并附上域名，符合条件时会直接公开提交。"
+        )
     if config.RULE_BOT_CLIENT_COMMUNITY_API_ENABLED:
         rows.append([CLIENT])
-    return Page(text, InlineKeyboardMarkup([*rows, [HOME]]))
+    return Page(text, InlineKeyboardMarkup([*rows, [GUIDE, HOME]]))
 
 
 def prompt(add: bool, count: int | None, remaining: int) -> Page:
     if add:
-        if remaining == 0:
-            return Page(
-                "过去一小时的添加次数已用完，仍可查询域名。",
-                InlineKeyboardMarkup([[QUERY, HOME]]),
-            )
         text = (
-            "<b>添加直连规则</b>\n\n发送一个域名或网址，例如 <code>www.example.com</code>。\n"
-            "我会检查主域名 <code>example.com</code>，并在提交前展示最终规则。\n\n"
-            f"本小时还可添加 {remaining} 条。"
+            "➕ <b>添加直连规则</b>\n\n请发给我一个域名，例如 <code>shop.example.com</code>。\n\n"
+            "我会检查主域名 <code>example.com</code>。这条规则也会覆盖它的所有子域名。\n\n"
+            "📋 检查通过后先看预览。只有点「确认公开提交」才会写入 GitHub。\n\n"
+            f"📊 当前还可添加 {remaining} 条，按过去 60 分钟计算。"
         )
     else:
         text = (
-            "<b>查询直连状态</b>\n\n发送一个域名或网址，例如 <code>example.com</code>。\n"
-            "我会检查规则库、GeoSite 和网络归属。查询不会修改规则。"
+            "🔍 <b>查询直连状态</b>\n\n请发给我一个域名，比如 <code>shop.example.com</code>。\n\n"
+            "我会告诉你有没有规则覆盖它，以及是否值得添加。查询不会修改规则。"
         )
         if count is not None:
-            text += f"\n\n规则库现有 {count:,} 条直连规则。"
-    return Page(text, InlineKeyboardMarkup([[QUERY if add else ADD, HOME]]))
+            text += f"\n\n📊 规则库现有 {count:,} 条直连规则。"
+    return Page(text, InlineKeyboardMarkup([[GUIDE], [QUERY if add else ADD, HOME]]))
 
 
-def query_screen(domain: str, rules: dict, geosite: bool | None, info: dict) -> Screen:
+def query_screen(
+    domain: str, rules: dict, geosite: bool | None, info: dict, *, has_quota: bool
+) -> Screen:
     existing = rules.get("exists")
     unavailable = bool(rules.get("error")) or existing is None
     matches = rules.get("matches", [])
@@ -140,20 +168,37 @@ def query_screen(domain: str, rules: dict, geosite: bool | None, info: dict) -> 
     can_add = False
     if existing or geosite:
         title = "✅ 已有直连规则覆盖"
+        advice = "不用重复添加。如果设备仍在走代理，请检查是否已更新规则，以及是否有其他规则优先匹配。"
     elif unavailable or geosite is None:
-        title = "暂时无法完整核对规则"
+        title = "⚠️ 暂时无法完整核对规则"
+        advice = "现在还不能确定是否需要添加。稍后再发一次这个域名就好。"
     elif failed:
-        title = {
-            "nxdomain": "域名不存在",
-            "empty_dns": "没有可用的地址记录",
-        }.get(info.get("error_code"), "暂时无法判断网络归属")
+        title, advice = {
+            "nxdomain": (
+                "🔎 没有找到这个域名",
+                "请检查拼写，或从浏览器地址栏复制域名再试。",
+            ),
+            "empty_dns": (
+                "ℹ️ 没有可用的地址记录",
+                "暂时无法判断这个域名是否适合直连，建议先不添加。",
+            ),
+        }.get(
+            info.get("error_code"),
+            ("⚠️ 暂时无法判断网络归属", "请稍后再发一次这个域名。"),
+        )
     elif not target:
-        title = "无法提取可注册域名"
+        title = "⚠️ 无法提取可注册域名"
+        advice = "请发送完整的网站域名，例如 <code>shop.example.com</code>。"
+    elif signals and not has_quota:
+        title = "🔍 暂无直连规则覆盖"
+        advice = "过去一小时的添加次数已用完。你可以继续查询，稍后再试着添加。"
     elif signals:
-        title = "可以继续检查直连条件"
+        title = "💡 可以继续检查"
+        advice = f"还没有规则覆盖这个域名。点「检查并预览」核对主域名 <code>{escape(target)}</code>，这一步不会提交。"
         can_add = True
     else:
-        title = "暂不建议添加直连规则"
+        title = "ℹ️ 暂不建议添加直连规则"
+        advice = "目前没有足够的证据表明这个网站适合直连。建议先保持现状。"
 
     def status(value):
         if value is None:
@@ -164,29 +209,34 @@ def query_screen(domain: str, rules: dict, geosite: bool | None, info: dict) -> 
         f"<b>{title}</b>",
         f"<code>{escape(domain)}</code>",
         "",
+        advice,
+        "",
+        "📂 补充规则库　" + status(None if unavailable else existing),
+        "📚 国内域名列表　" + status(geosite),
+    ]
+    details = [
+        "🔎 <b>查询详情</b>",
+        f"<code>{escape(domain)}</code>",
+        "",
         f"GitHub 规则　{status(None if unavailable else existing)}",
         f"GeoSite CN　{status(geosite)}",
     ]
     if failed:
-        lines.append("网络归属　暂无结论")
+        details.append("网络归属　暂无结论")
     elif signals:
-        lines.append("中国大陆归属　" + "、".join(signals))
+        details.append("中国大陆归属　" + "、".join(signals))
     else:
-        lines.append("网络归属　未达到直连条件")
-    if can_add:
-        lines.extend(["", f"添加前将单独核对主域名 <code>{escape(target)}</code>。"])
-
-    details = ["<b>查询详情</b>", f"<code>{escape(domain)}</code>"]
+        details.append("网络归属　未达到直连条件")
     if target and target != domain:
         details.append(f"主域名　<code>{escape(target)}</code>")
     if matches:
-        details.extend(["", "<b>命中规则</b>"])
+        details.extend(["", "📋 <b>命中规则</b>"])
         for match in matches[:3]:
             details.append(
                 f"第 {match['line']} 行　<code>{escape(match['rule'][:280])}</code>"
             )
     if info.get("details"):
-        details.extend(["", "<b>解析与归属</b>"])
+        details.extend(["", "🌐 <b>解析与归属</b>"])
         details.extend(escape(str(item)[:180]) for item in info["details"][:8])
     if info.get("ns_unavailable"):
         details.extend(["", "NS 归属　暂不可用"])
@@ -211,13 +261,13 @@ def query_screen(domain: str, rules: dict, geosite: bool | None, info: dict) -> 
 def result_page(screen: Screen, detail: bool = False) -> Page:
     rows = []
     if screen.can_add:
-        rows.append([button("检查并预览直连规则", f"review|{screen.token}")])
+        rows.append([button("➕ 检查并预览", f"review|{screen.token}")])
     toggle = (
-        button("返回摘要", f"summary|{screen.token}")
+        button("↩️ 返回摘要", f"summary|{screen.token}")
         if detail
-        else button("查看详情", f"details|{screen.token}")
+        else button("🔎 查看详情", f"details|{screen.token}")
     )
-    rows.extend([[toggle], [button("查询其他域名", "query_domain"), HOME]])
+    rows.extend([[toggle], [button("🔍 查询其他域名", "query_domain"), HOME]])
     return Page(
         screen.details if detail else screen.summary, InlineKeyboardMarkup(rows)
     )
@@ -226,40 +276,42 @@ def result_page(screen: Screen, detail: bool = False) -> Page:
 def preview(screen: Screen, repo: str, announce: bool = False) -> Page:
     force = screen.step == Step.FORCE
     lines = [
-        "<b>确认管理员添加</b>" if force else "<b>提交前预览</b>",
+        "🛡️ <b>确认管理员添加</b>" if force else "📋 <b>提交前预览</b>",
         "",
         f"<code>DOMAIN-SUFFIX,{escape(screen.domain)}</code>",
-        "这条规则覆盖主域名和所有子域名。",
+        f"确认后，<code>{escape(screen.domain)}</code> 和它的所有子域名都会被这条规则覆盖。",
         "",
         "仅跳过归属地限制。域名仍需能解析，且不能已被规则覆盖。"
         if force
         else escape(screen.reason),
         "",
-        f"公开仓库　{escape(repo)}",
-        f"提交者　{escape(screen.author)}",
+        f"📂 公开仓库　{escape(repo)}",
+        f"👤 提交者　{escape(screen.author)}",
     ]
     if screen.description:
-        lines.append(f"公开说明　{escape(screen.description)}")
+        lines.append(f"📝 公开说明　{escape(screen.description)}")
+    elif not force:
+        lines.append("📝 说明可留空，填写后会回到这里确认。")
     lines.extend(["", "规则、署名、时间和填写的说明会保留在 GitHub 提交历史中。"])
     if announce:
-        lines.append("提交成功后还会在群组播报。")
-    rows = [[button("确认公开提交", f"publish|{screen.token}")]]
+        lines.append("📣 提交成功后还会在群组播报。")
+    rows = [[button("✅ 确认公开提交", f"publish|{screen.token}")]]
     if not force:
         note = [
             button(
-                "修改说明" if screen.description else "填写说明（可选）",
+                "✏️ 修改说明" if screen.description else "📝 填写说明（可选）",
                 f"note|{screen.token}",
             )
         ]
         if screen.description:
-            note.append(button("移除说明", f"clear|{screen.token}"))
+            note.append(button("🗑️ 移除说明", f"clear|{screen.token}"))
         rows.append(note)
-    rows.append([button("取消", f"cancel|{screen.token}")])
+    rows.append([button("↩️ 取消", f"cancel|{screen.token}")])
     return Page("\n".join(lines), InlineKeyboardMarkup(rows))
 
 
 def note_page(screen: Screen, invalid: bool = False) -> Page:
-    text = ("<b>请重新填写说明</b>" if invalid else "<b>填写公开说明</b>") + (
+    text = ("✏️ <b>请重新填写说明</b>" if invalid else "📝 <b>填写公开说明</b>") + (
         f"\n<code>{escape(screen.domain)}</code>\n\n"
         "发送一行文字，最多 20 个字符。请勿填写个人或敏感信息。\n"
         "发送后将返回预览，等待你确认。"
@@ -269,8 +321,8 @@ def note_page(screen: Screen, invalid: bool = False) -> Page:
         InlineKeyboardMarkup(
             [
                 [
-                    button("返回预览", f"back|{screen.token}"),
-                    button("取消", f"cancel|{screen.token}"),
+                    button("📋 返回预览", f"back|{screen.token}"),
+                    button("↩️ 取消", f"cancel|{screen.token}"),
                 ]
             ]
         ),
@@ -285,22 +337,23 @@ def outcome(
     uncertain = result.get("submission_uncertain")
     if action == "added":
         text = (
-            f"✅ <b>直连规则已添加</b>\n<code>DOMAIN-SUFFIX,{escape(domain)}</code>"
-            f"\n\n本小时还可添加 {result['rate_limit_remaining']} 条。"
+            f"🎉 <b>直连规则已添加</b>\n<code>DOMAIN-SUFFIX,{escape(domain)}</code>"
+            "\n\n规则已写入 GitHub。请在设备上更新规则，或等待下一次自动更新。"
+            f"\n\n📊 当前还可添加 {result['rate_limit_remaining']} 条。"
         )
         if result.get("commit_url"):
             rows.append(
-                [InlineKeyboardButton("查看 GitHub 提交", url=result["commit_url"])]
+                [InlineKeyboardButton("🔗 查看 GitHub 提交", url=result["commit_url"])]
             )
     else:
-        title = {"exists": "已覆盖，无需添加", "rejected": "未通过直连检查"}.get(
-            action, "暂时无法确认提交结果" if uncertain else "未能添加直连规则"
+        title = {"exists": "✅ 已覆盖，无需添加", "rejected": "ℹ️ 未通过直连检查"}.get(
+            action, "⏳ 暂时无法确认提交结果" if uncertain else "⚠️ 未能添加直连规则"
         )
         text = f"<b>{title}</b>\n<code>{escape(domain)}</code>\n\n{escape(result['message'])}"
         if admin_action:
-            rows.append([button("管理员添加…", admin_action)])
+            rows.append([button("🛡️ 管理员添加…", admin_action)])
     if not group:
         rows.append(
-            [QUERY if uncertain else button("添加其他域名", "add_direct_rule"), HOME]
+            [QUERY if uncertain else button("➕ 添加其他域名", "add_direct_rule"), HOME]
         )
     return Page(text, InlineKeyboardMarkup(rows) if rows else None)

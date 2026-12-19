@@ -12,6 +12,7 @@ from ..utils.privacy import log_reference
 
 class DeferredDomainService:
     MAX_PENDING = 10000
+    MAX_DNS_RETRIES = 12
     INITIAL_DELAY = 300
     MAX_DELAY = 21600
 
@@ -39,6 +40,12 @@ class DeferredDomainService:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS deferred_due ON deferred_domains(next_attempt)"
                 )
+                # Older versions stored uncapped retry counts. Prune before
+                # loading the index, including rows not due until hours later.
+                removed = connection.execute(
+                    "DELETE FROM deferred_domains WHERE attempts >= ?",
+                    (self.MAX_DNS_RETRIES,),
+                ).rowcount
                 self._pending_keys = {
                     tuple(row)
                     for row in connection.execute(
@@ -46,6 +53,8 @@ class DeferredDomainService:
                     )
                 }
             self.path.chmod(0o600)
+            if removed:
+                logger.info("启动时清理已达到重试上限的延后记录，数量={}", removed)
         except BaseException:
             self._connection.close()
             raise
@@ -162,7 +171,7 @@ class DeferredDomainService:
         ).fetchone()
         return dict(row) if row else None
 
-    def _finish(self, row, terminal):
+    def _finish(self, row, terminal: bool, attempts: int):
         with self._connection as connection:
             if terminal:
                 connection.execute(
@@ -170,13 +179,11 @@ class DeferredDomainService:
                     (row["domain"], row["source"]),
                 )
             else:
-                delay = min(
-                    self.INITIAL_DELAY * 2 ** min(row["attempts"] + 1, 7),
-                    self.MAX_DELAY,
-                )
+                # Infrastructure failures stay at the current backoff step.
+                delay = min(self.INITIAL_DELAY * 2**attempts, self.MAX_DELAY)
                 connection.execute(
-                    "UPDATE deferred_domains SET attempts=attempts+1, next_attempt=? WHERE domain=? AND source=?",
-                    (time.time() + delay, row["domain"], row["source"]),
+                    "UPDATE deferred_domains SET attempts=?, next_attempt=? WHERE domain=? AND source=?",
+                    (attempts, time.time() + delay, row["domain"], row["source"]),
                 )
             # Drain a backlog in one executor trip per item.
             return self._next()
@@ -203,14 +210,17 @@ class DeferredDomainService:
             logger.warning("后台域名重试失败，error_type={}", type(error).__name__)
             result = {}
 
-        terminal = result.get("action") in (
-            "added",
-            "exists",
-            "rejected",
-        ) or result.get("error_code") in (
-            "nxdomain",
-            "empty_dns",
-            "invalid_domain",
+        # The initial submission enqueues with zero attempts. Only a completed
+        # background check reporting inconclusive DNS spends a retry.
+        code = result.get("error_code")
+        attempts = row["attempts"]
+        if code == "temporary_dns":
+            attempts += 1
+        exhausted = attempts >= self.MAX_DNS_RETRIES
+        terminal = (
+            exhausted
+            or result.get("action") in ("added", "exists", "rejected")
+            or code in ("nxdomain", "empty_dns", "invalid_domain")
         )
 
         def completed(_):
@@ -219,7 +229,9 @@ class DeferredDomainService:
 
         while True:
             try:
-                save = self._schedule(self._finish, row, terminal, on_success=completed)
+                save = self._schedule(
+                    self._finish, row, terminal, attempts, on_success=completed
+                )
                 next_row = await asyncio.shield(save)
                 break
             except sqlite3.OperationalError as error:
@@ -230,10 +242,12 @@ class DeferredDomainService:
                 )
                 await asyncio.sleep(60)
         logger.info(
-            "后台域名重试完成，domain_ref={}，terminal={}，action={}",
+            "后台域名重试完成，domain_ref={}，terminal={}，action={}，dns_retries={}，exhausted={}",
             log_reference(row["domain"]),
             terminal,
             result.get("action", "error"),
+            attempts,
+            exhausted,
         )
         return next_row
 

@@ -11,7 +11,7 @@ from loguru import logger
 
 from ..utils.domain_utils import extract_second_level_domain, normalize_domain
 from ..utils.privacy import log_reference
-from .dns_service import DNSService
+from .dns_service import DNSResolutionFailed, DNSService, DNSUnavailable
 from .geoip_service import GeoIPService
 
 
@@ -62,21 +62,40 @@ class DomainChecker:
             "recommendation": "",
             "details": [],
         }
+        # A and NS are independent admission paths. A failure in an optional
+        # branch must not cancel a valid result from the other branch.
+        failures: set[str] = set()
+
+        async def records(query, name: str) -> list[str]:
+            try:
+                return await query(name)
+            except DNSUnavailable:
+                failures.add("temporary_error")
+            except DNSResolutionFailed:
+                failures.add("temporary_dns")
+            return []
+
+        async def addresses():
+            host = self.dns_service.query_a_record
+            if not registered or registered == normalized:
+                return await records(host, normalized), []
+            async with asyncio.TaskGroup() as group:
+                first = group.create_task(records(host, normalized))
+                parent = group.create_task(records(host, registered))
+            return first.result(), parent.result()
+
         try:
             async with asyncio.TaskGroup() as group:
-                addresses = group.create_task(
-                    self._query_addresses(normalized, registered)
-                )
+                address_task = group.create_task(addresses())
+                query_ns = self.dns_service.query_ns_records
                 # Give fast A answers a head start. Once the wait exceeds a
                 # normal round trip, overlap NS resolution with a slow A lookup.
                 nameservers = None
                 if admission_only:
-                    await asyncio.wait([addresses], timeout=0.15)
-                if not admission_only or not addresses.done():
-                    nameservers = group.create_task(
-                        self.dns_service.query_ns_records(ns_domain)
-                    )
-                result["domain_ips"], result["second_level_ips"] = await addresses
+                    await asyncio.wait([address_task], timeout=0.15)
+                if not admission_only or not address_task.done():
+                    nameservers = group.create_task(records(query_ns, ns_domain))
+                result["domain_ips"], result["second_level_ips"] = await address_task
                 if admission_only:
                     self._describe_addresses(result)
                     if (
@@ -88,9 +107,7 @@ class DomainChecker:
                         return self._finish(result)
                     result["details"].clear()
                 if nameservers is None:
-                    nameservers = group.create_task(
-                        self.dns_service.query_ns_records(ns_domain)
-                    )
+                    nameservers = group.create_task(records(query_ns, ns_domain))
                 servers = await nameservers
 
             # 同一主机的大小写变体不能重复计入集群门槛。
@@ -109,16 +126,22 @@ class DomainChecker:
                 self._describe_nameservers(
                     result, {ns: task.result() for ns, task in lookups.items()}
                 )
-                if result.get("error"):
-                    return result
             else:
                 result["details"].append("无法查询到 NS 记录")
 
+            if self._has_china_signal(result):
+                return self._finish(result)
+            if "temporary_error" in failures:
+                raise DNSUnavailable("解析器不可用，暂时无法判断域名归属")
+            if result.get("error"):
+                return result
             if not (
                 result["domain_ips"] or result["second_level_ips"] or result["ns_ips"]
             ):
                 status = await self.dns_service.classify_domain_resolution(ns_domain)
                 return self._unresolved(result, status)
+            if "temporary_dns" in failures:
+                return self._unresolved(result, "unknown")
             return self._finish(result)
         # TaskGroup can wrap failures of multiple resolvers. Handle only
         # operational errors, preserving cancellation and unrelated failures.
@@ -128,22 +151,14 @@ class DomainChecker:
                 log_reference(domain),
                 type(errors.exceptions[0]).__name__,
             )
-            # Only missing DNS evidence permits durable handoff. Local failures
-            # must remain retryable at the HTTP boundary.
+            # Local or transport failures are retryable at the HTTP boundary
+            # and never consume a queued domain's DNS retry budget.
             result.update(
                 lookup_status="unknown",
                 error_code="temporary_error",
                 error="网络归属检查暂不可用",
             )
         return result
-
-    async def _query_addresses(self, domain: str, registered: str | None):
-        if not registered or registered == domain:
-            return await self.dns_service.query_a_record(domain), []
-        async with asyncio.TaskGroup() as group:
-            host = group.create_task(self.dns_service.query_a_record(domain))
-            parent = group.create_task(self.dns_service.query_a_record(registered))
-        return host.result(), parent.result()
 
     def _describe_addresses(self, result: dict[str, Any]) -> None:
         def describe(addresses, label):
@@ -252,6 +267,11 @@ class DomainChecker:
             and not result["second_level_china_status"]
             and china_hosts + possible_extra_china_hosts >= minimum
         ):
+            if any(
+                len(replies) < required_resolvers
+                for replies in evidence_by_host.values()
+            ):
+                raise RuntimeError("可用的 NS 地址解析器不足")
             result.update(
                 lookup_status="unknown",
                 error_code="temporary_dns",

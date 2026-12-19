@@ -233,7 +233,11 @@ Rule-Bot writes domains it successfully adds to the target GitHub repository and
 
 The Rule-Bot Client endpoint is disabled by default. Before enabling it, read the [Wiki integration guide](https://github.com/Aethersailor/Rule-Bot/wiki/Rule-Bot-Client-接入) and the [Privacy Notice](PRIVACY.md). Use HTTPS and bearer tokens, and bind the listening port only to the host's loopback address. Hiding the API path reduces scan noise. Authentication is still required.
 
-If DNS results are temporarily inconclusive, the Client API persists the domain and retries it in the background. Users can continue using their current client. For compatibility with older clients, the response to that request uses `HTTP 200` and `status=rejected_policy` with `deferred=true`. The rule is omitted for now, and the server handles subsequent checks. Older clients continue to the next record. GitHub failures, queue write failures, and rate limiting still return retryable errors. Persist the entire data directory to retain the background queue. See the [Privacy Notice](PRIVACY.md) for what data is stored.
+When DNS results are inconclusive, the Client API persists the domain for background checks. After the database commit, it returns `HTTP 200` and `status=rejected_policy` with `deferred=true`. No rule has been added yet. The server has accepted the work and older clients can proceed to the next record.
+
+Each domain gets **up to 12 DNS retries per ingress** after the initial submission. The server removes the record when it reaches a decision or the twelfth retry is still inconclusive. A later submission can start a new check. Server connectivity, data source, GitHub and storage failures, as well as rate limits, do not consume DNS retries.
+
+Keep the existing data directory mounted. No configuration change or client upgrade is required. On startup the server automatically removes old records whose stored retry count has reached 12 and preserves the progress of the remaining records. See the [Privacy Notice](PRIVACY.md) for retention details.
 
 ## 🔗 Related Projects and Where to Get Help
 

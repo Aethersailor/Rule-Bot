@@ -29,6 +29,14 @@ _DOH_HEADERS = {
 Resolution = Literal["exists", "empty", "nxdomain", "unknown"]
 
 
+class DNSUnavailable(RuntimeError):
+    """No resolver delivered a usable DNS packet."""
+
+
+class DNSResolutionFailed(RuntimeError):
+    """Resolvers replied with SERVFAIL instead of a positive or negative answer."""
+
+
 class _Query(NamedTuple):
     message: dns.message.QueryMessage
     encoded: str
@@ -158,6 +166,7 @@ class DNSService:
         start = time.perf_counter()
         tasks = []
         records = []
+        received_reply = definitive = False
         try:
             await self.start()
             query = self._build_dns_query(domain, use_edns_china, record_type)
@@ -167,13 +176,24 @@ class DNSService:
             ]
             for future in asyncio.as_completed(tasks):
                 answer = await future
-                if answer and answer.records:
+                if answer is None:
+                    continue
+                received_reply = True
+                if answer.rcode == dns.rcode.SERVFAIL:
+                    continue
+                definitive = True
+                if answer.records:
                     records = answer.records
                     break
             if is_ns and not records:
                 fallback = await self._system_answer(domain, dns.rdatatype.NS)
                 if fallback:
+                    received_reply = definitive = True
                     records = fallback.records
+            if not received_reply:
+                raise DNSUnavailable("没有收到有效的 DNS 响应")
+            if not definitive:
+                raise DNSResolutionFailed("解析器返回 SERVFAIL")
             if records:
                 if is_ns:
                     self._ns_cache.set(domain, records)
@@ -191,7 +211,7 @@ class DNSService:
                 log_reference(domain),
                 type(error).__name__,
             )
-            return []
+            raise DNSUnavailable("DNS 查询不可用") from error
         finally:
             for task in tasks:
                 if not task.done():
@@ -215,13 +235,19 @@ class DNSService:
             responses = await asyncio.gather(
                 *(self._exchange(url, query) for url in self._address_servers.values())
             )
+            # An empty list means a DNS reply without usable addresses.
+            # An absent key means the resolver could not be reached or trusted.
             evidence = {
                 name: response.records
                 for name, response in zip(self._address_servers, responses)
-                if response and response.records
+                if response is not None
             }
             # 暂时不可用的解析器下次必须重新查询，避免缓存不完整的证据。
-            if evidence and len(evidence) == len(self._address_servers):
+            if (
+                evidence
+                and len(evidence) == len(self._address_servers)
+                and all(evidence.values())
+            ):
                 self._a_evidence_cache.set((domain, use_edns_china), evidence)
             return evidence
         except (
@@ -240,7 +266,7 @@ class DNSService:
             METRICS.record_request(
                 "dns.query_a_evidence",
                 (time.perf_counter() - start) * 1000,
-                success=bool(evidence),
+                success=any(evidence.values()),
             )
 
     async def _classify_domain_resolution(self, domain: str) -> Resolution:
@@ -248,13 +274,13 @@ class DNSService:
         await self.start()
         try:
             query = self._build_dns_query(domain, False)
-        except (ValueError, dns.exception.DNSException):
-            return "unknown"
+        except (ValueError, dns.exception.DNSException) as error:
+            raise RuntimeError("无法构造 DNS 状态查询") from error
         answers = await asyncio.gather(
             *(self._exchange(url, query) for url in self._address_servers.values()),
             self._system_answer(domain, dns.rdatatype.A),
         )
-        nxdomain = empty = 0
+        nxdomain = empty = servfail = 0
         for answer in answers:
             if not answer:
                 continue
@@ -264,10 +290,16 @@ class DNSService:
                 empty += 1
             elif answer.rcode == dns.rcode.NXDOMAIN:
                 nxdomain += 1
+            elif answer.rcode == dns.rcode.SERVFAIL:
+                servfail += 1
         if nxdomain >= 2:
             return "nxdomain"
         if empty >= 2:
             return "empty"
+        # A single negative response falls short only because the other
+        # resolvers were unavailable. Do not charge the domain for that.
+        if not servfail and nxdomain + empty < 2:
+            raise DNSUnavailable("DNS 状态查询缺少独立响应")
         return "unknown"
 
     async def _system_answer(self, domain: str, record_type: int) -> _Answer | None:
@@ -339,6 +371,10 @@ class DNSService:
         if not query.is_response(response) or response.flags & dns.flags.TC:
             raise ValueError("DNS 响应与查询不符或已截断")
         code = response.rcode()
+        # SERVFAIL is a response about this query, unlike an HTTP failure,
+        # timeout or malformed packet. Never accept records from an error.
+        if code == dns.rcode.SERVFAIL:
+            return _Answer(code, [])
         if code not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
             raise ValueError("解析器返回错误")
         # 只使用问题对应的答案（含 CNAME 链），不得混入其他名称的地址。

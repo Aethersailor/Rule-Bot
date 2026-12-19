@@ -1,22 +1,26 @@
-"""使用 DoH 查询地址和 NS。普通查询取首个有效答案，NS 归属保留各解析器证据。"""
+"""查询地址和 NS。父区委派仅提供 NS 名称，地址归属仍使用各解析器的独立证据。"""
 
 import asyncio
 import base64
+import ipaddress
 import time
 from typing import Literal, NamedTuple
 
 import aiohttp
+import dns.asyncquery
 import dns.asyncresolver
 import dns.edns
 import dns.exception
 import dns.flags
 import dns.message
 import dns.rcode
+import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
 from loguru import logger
 
 from ..utils.cache import TTLCache
+from ..utils.domain_utils import extract_second_level_domain
 from ..utils.metrics import METRICS
 from ..utils.privacy import log_reference
 from ..utils.singleflight import SingleFlight
@@ -126,14 +130,18 @@ class DNSService:
         )
         return list(records)
 
-    async def query_ns_records(self, domain: str) -> list[str]:
+    async def query_ns_records(
+        self, domain: str, *, allow_delegation: bool = True
+    ) -> list[str]:
         cached = self._ns_cache.get(domain)
         if cached is not None:
             METRICS.inc("dns.cache.ns.hit")
             return list(cached)
         records = await self._queries.run(
-            ("ns", domain),
-            lambda: self._first_answer(domain, dns.rdatatype.NS, False),
+            ("ns", domain, allow_delegation),
+            lambda: self._first_answer(
+                domain, dns.rdatatype.NS, False, allow_delegation=allow_delegation
+            ),
         )
         return list(records)
 
@@ -157,7 +165,12 @@ class DNSService:
         )
 
     async def _first_answer(
-        self, domain: str, record_type: int, use_edns_china: bool
+        self,
+        domain: str,
+        record_type: int,
+        use_edns_china: bool,
+        *,
+        allow_delegation: bool = False,
     ) -> list[str]:
         is_ns = record_type == dns.rdatatype.NS
         kind = "ns" if is_ns else "a"
@@ -167,6 +180,7 @@ class DNSService:
         tasks = []
         records = []
         received_reply = definitive = False
+        nxdomain = False
         try:
             await self.start()
             query = self._build_dns_query(domain, use_edns_china, record_type)
@@ -182,6 +196,9 @@ class DNSService:
                 if answer.rcode == dns.rcode.SERVFAIL:
                     continue
                 definitive = True
+                if answer.rcode == dns.rcode.NXDOMAIN:
+                    nxdomain = True
+                    continue
                 if answer.records:
                     records = answer.records
                     break
@@ -189,7 +206,13 @@ class DNSService:
                 fallback = await self._system_answer(domain, dns.rdatatype.NS)
                 if fallback:
                     received_reply = definitive = True
+                    nxdomain |= fallback.rcode == dns.rcode.NXDOMAIN
                     records = fallback.records
+                if allow_delegation and not records and not nxdomain:
+                    records = await self._delegated_ns(domain)
+                    if records:
+                        # 只缓存常规 NS。委派不能掩盖后续查询的 NXDOMAIN。
+                        return records
             if not received_reply:
                 raise DNSUnavailable("没有收到有效的 DNS 响应")
             if not definitive:
@@ -222,6 +245,70 @@ class DNSService:
                 (time.perf_counter() - start) * 1000,
                 success=bool(records),
             )
+
+    async def _delegated_ns(self, domain: str) -> list[str]:
+        """只为可注册域名查父区，父区自身的 NS 查询不再触发委派回退。"""
+        if extract_second_level_domain(domain) != domain:
+            return []
+        try:
+            async with asyncio.timeout(min(6, self._timeout_total)):
+                parent = domain.partition(".")[2]
+                while parent:
+                    hosts = await self.query_ns_records(parent, allow_delegation=False)
+                    if hosts:
+                        break
+                    # 多级公共后缀不一定是独立的 DNS 区域。
+                    parent = parent.partition(".")[2]
+                else:
+                    return []
+
+                servers = await self._query_parent(domain, hosts)
+                # 父区可能仍保留已失效的委派。无 A 证据时沿用多解析器的否定判定。
+                if (
+                    servers
+                    and not self._a_cache.get((domain, True))
+                    and await self.classify_domain_resolution(domain) == "nxdomain"
+                ):
+                    return []
+                return servers
+        except (TimeoutError, DNSUnavailable, DNSResolutionFailed):
+            # 保留原始查询的空答、SERVFAIL 和传输故障分类。
+            pass
+        return []
+
+    async def _query_parent(self, domain: str, hosts: list[str]) -> list[str]:
+        for host in hosts[:3]:
+            try:
+                addresses = await self.query_a_record(host, use_edns_china=False)
+            except (DNSUnavailable, DNSResolutionFailed):
+                continue
+            for address in addresses[:2]:
+                ip = ipaddress.IPv4Address(address)
+                if not ip.is_global or ip.is_multicast:
+                    continue
+                query = dns.message.make_query(domain, dns.rdatatype.NS, flags=0)
+                try:
+                    async with self._semaphore:
+                        reply, _ = await dns.asyncquery.udp_with_fallback(
+                            query, address, timeout=2
+                        )
+                except (dns.exception.DNSException, OSError, EOFError):
+                    continue
+                if not query.is_response(reply) or reply.flags & dns.flags.TC:
+                    continue
+                if reply.rcode() == dns.rcode.NXDOMAIN:
+                    return []
+                if reply.rcode() != dns.rcode.NOERROR or reply.answer:
+                    continue
+                # 只信任与问题完全匹配的委派。忽略上级 NS 和附带的 glue 地址。
+                for rrset in reply.authority:
+                    if (
+                        rrset.name == query.question[0].name
+                        and rrset.rdclass == dns.rdataclass.IN
+                        and rrset.rdtype == dns.rdatatype.NS
+                    ):
+                        return self._records(rrset, dns.rdatatype.NS)
+        return []
 
     async def _query_a_record_evidence(
         self, domain: str, use_edns_china: bool = True

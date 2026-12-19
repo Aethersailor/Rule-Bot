@@ -54,7 +54,9 @@ Client API 收到暂时无法判断的 DNS 结果时，会把可注册域名和�
 
 ## 网络和外部服务
 
-Rule-Bot 会把待检查域名交给配置的 DNS over HTTPS 服务，并使用 GeoIP、GeoSite 和目标 GitHub 仓库完成规则判断。相应服务提供方可能处理域名、出口 IP、请求时间和常规网络元数据。
+Rule-Bot 使用配置的 DNS over HTTPS 服务和系统 DNS 解析域名，并结合本地 GeoIP、GeoSite 和目标 GitHub 仓库判断规则覆盖及归属。
+
+常规 NS 查询没有取得记录且未明确返回域名不存在时，服务端可能向父区权威 DNS 服务器直接查询可注册域名的 NS 委派。这一步使用未加密的 DNS 查询（UDP 53，应答截断时改用 TCP 53）。父区服务器和沿途网络可以看到查询的域名、服务端出口 IP 和查询时间。请求不包含 Telegram 用户信息、客户端 Token 或客户端 IP。
 
 公网入口经过 Cloudflare、反向代理或其他 CDN 时，这些服务也会处理连接元数据。Rule-Bot Client API 的 HTTP access log 默认关闭，业务代码不读取客户端 IP；反向代理、CDN、容器平台和宿主机仍可能另行记录访问数据。客户端可配置可信代理改变入口看到的出口 IP，但代理提供方会看到连接目标和时间。
 

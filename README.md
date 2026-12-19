@@ -101,6 +101,8 @@ You can also send `/query` or `/add` without a domain and follow the prompt. The
 
 Rule-Bot checks the registrable domain, skips `.cn` and checks for coverage in the target file and `GEOSITE:CN`. An IP in mainland China is sufficient to proceed. When only NS records indicate mainland China, Rule-Bot requires agreement across resolvers, two GeoIP datasets and a quorum of name servers. One NS IP alone is insufficient. Rule-Bot checks the domain again on confirmation and links to the GitHub commit on success.
 
+Some domains have a delegation in the parent zone but return no NS records of their own. If neither DoH nor the system resolver finds any name servers, Rule-Bot asks the parent zone for the delegation. It skips this fallback when an NS query returns `NXDOMAIN`. The referral supplies only the server names. The same address and location checks still apply.
+
 ### Group Membership Requirements
 
 Operators can configure standard private chats and community token issuance independently. Both settings accept `true` and `false`. Omitting a setting preserves the behavior of earlier versions.
@@ -229,7 +231,7 @@ See the [performance notes](docs/performance.md) for concurrency, upgrade bounda
 
 ## 🔐 Security and Privacy
 
-Rule-Bot writes domains it successfully adds to the target GitHub repository and its commit history. Those domains are public if the target repository is public. DNS, NS, and GeoIP checks disclose the domains being checked to the respective service providers.
+Rule-Bot writes domains it successfully adds to the target GitHub repository and its commit history. Those domains are public if the target repository is public. DNS resolvers and any parent name servers contacted during fallback can see the queried name and the server's public IP. Parent queries use outbound UDP port 53 and switch to TCP port 53 for truncated responses.
 
 The Rule-Bot Client endpoint is disabled by default. Before enabling it, read the [Wiki integration guide](https://github.com/Aethersailor/Rule-Bot/wiki/Rule-Bot-Client-接入) and the [Privacy Notice](PRIVACY.md). Use HTTPS and bearer tokens, and bind the listening port only to the host's loopback address. Hiding the API path reduces scan noise. Authentication is still required.
 

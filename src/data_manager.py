@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from os import stat_result
 from pathlib import Path
-from re import Pattern
 from typing import Any
 
 import aiohttp
@@ -67,14 +66,15 @@ class _LocalData:
     def fresh(self, source: _Source, interval: int) -> bool:
         # 304 和相同内容的 200 也算成功检查，文件本身无需改写。
         now = time.time()
-        checked = self.stat.st_mtime
-        if self.meta.get("source") in source.urls:
-            try:
-                updated = datetime.fromisoformat(self.meta["updated_at"]).timestamp()
-                if checked <= updated <= now:
-                    checked = updated
-            except (KeyError, ValueError, TypeError, OverflowError, OSError):
-                pass
+        modified = self.stat.st_mtime
+        if self.meta.get("source") not in source.urls:
+            return 0 <= now - modified <= interval
+        try:
+            updated = datetime.fromisoformat(self.meta["updated_at"]).timestamp()
+        except (KeyError, ValueError, TypeError, OverflowError, OSError):
+            # Older metadata may lack a usable check time. Trust the file mtime.
+            updated = modified
+        checked = updated if modified <= updated <= now else modified
         return 0 <= now - checked <= interval
 
 
@@ -86,7 +86,7 @@ class DataManager:
         self.geosite_exact_domains: set[str] = set()
         self.geosite_suffixes: set[str] = set()
         self.geosite_keywords: list[str] = []
-        self.geosite_regex_patterns: list[Pattern[str]] = []
+        self.geosite_regex_patterns: list[re.Pattern[str]] = []
         self._update_lock = asyncio.Lock()
         self._loaded_hashes: dict[str, str | None] = {}
         self.baseline_available = False
@@ -281,12 +281,12 @@ class DataManager:
 
     def _parse_geosite_file(
         self,
-    ) -> tuple[set[str], set[str], list[str], list[Pattern[str]], int]:
+    ) -> tuple[set[str], set[str], list[str], list[re.Pattern[str]], int]:
         """Parse the potentially large GeoSite file outside the event loop."""
         exact: set[str] = set()
         suffixes: set[str] = set()
         keywords: list[str] = []
-        regex_patterns: list[Pattern[str]] = []
+        regex_patterns: list[re.Pattern[str]] = []
         include_count = 0
 
         with self.geosite_file.open("r", encoding="utf-8") as handle:

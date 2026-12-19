@@ -41,11 +41,12 @@ class Page:
     async def edit(self, query):
         return await query.edit_message_text(self.text, **self.options())
 
-    async def deliver(self, message, previous=None):
+    async def deliver(self, message, previous=None) -> None:
         """A failed edit must never cause a completed write to run again."""
         if previous is not None:
             try:
-                return await previous.edit_text(self.text, **self.options())
+                await previous.edit_text(self.text, **self.options())
+                return
             except TelegramError as exc:
                 if (
                     isinstance(exc, BadRequest)
@@ -53,7 +54,7 @@ class Page:
                 ):
                     return
                 logger.warning("无法编辑结果，改发新消息: {}", type(exc).__name__)
-        return await self.send(message)
+        await self.send(message)
 
 
 def identity(user) -> str:

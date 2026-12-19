@@ -449,13 +449,9 @@ class GitHubService:
                     if error.status != 409:
                         raise
                     commit_attempted = False
-                    if attempt == max_retries:
-                        return {
-                            "success": False,
-                            "error": "GitHub 更新冲突，多次重试失败",
-                        }
-                    logger.warning("GitHub 更新冲突，准备重试")
-                    await asyncio.sleep(0.5 * attempt)
+                    if attempt < max_retries:
+                        logger.warning("GitHub 更新冲突，准备重试")
+                        await asyncio.sleep(0.5 * attempt)
                     continue
 
                 logger.info(
@@ -470,6 +466,7 @@ class GitHubService:
                     "commit_sha": commit_sha,
                     "commit_url": f"https://github.com/{self.config.GITHUB_REPO}/commit/{commit_sha}",
                 }
+            return {"success": False, "error": "GitHub 更新冲突，多次重试失败"}
 
         except ValueError as error:
             logger.warning("添加规则失败，error_type={}", type(error).__name__)

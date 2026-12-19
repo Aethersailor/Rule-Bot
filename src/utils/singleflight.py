@@ -1,11 +1,11 @@
 """Bounded sharing of in-flight, side-effect-free async work."""
 
 import asyncio
+from collections.abc import Awaitable, Callable, Hashable
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Hashable, TypeVar
+from typing import TypeVar
 
 from .metrics import METRICS
-
 
 T = TypeVar("T")
 

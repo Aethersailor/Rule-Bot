@@ -86,17 +86,20 @@ To get started, see the following resources.
 
 ### Private Chats
 
-Send `/start` to open the main menu. You can also use the following commands directly.
+Send a domain or URL in a private chat to look it up, or send `/start` to open the menu.
 
 | Command | Purpose |
 | --- | --- |
-| `/query` | Look up the domain's status and check results without changing rules |
-| `/add` | Check a domain and start the workflow for adding a direct-routing rule |
+| `/query example.com` | Check coverage and expand network details |
+| `/add example.com` | Check the registrable domain and preview the rule |
 | `/help` | View the bot's built-in help |
 | `/id` | View your Telegram user ID |
-| `/skip` | Skip the explanation when adding a rule and continue with the submission |
+| `/skip` | Leave the note editor and return to the preview |
+| `/cancel` | Discard the current private chat operation |
 
-The add workflow normalizes the domain first, then checks `.cn` handling, the target rule file, `GEOSITE:CN`, DNS, NS, and GeoIP. The workflow can continue if the target domain's IP address is in mainland China. When the mainland China signal comes only from NS records, the result must pass checks using multiple resolvers and two GeoIP datasets, and meet the name-server quorum requirement. A match on a single NS IP address does not trigger an addition. Only eligible domains reach the confirmation step. After a successful submission, the bot shows the rule it added and links to the GitHub commit.
+You can also send `/query` or `/add` without a domain and follow the prompt. The preview shows the rule, repository, attribution and optional note. You can edit or remove the note before confirming. **Only the final confirmation publishes the rule.** Preview buttons expire after 15 minutes or when you start a new operation.
+
+Rule-Bot checks the registrable domain, skips `.cn` and checks for coverage in the target file and `GEOSITE:CN`. An IP in mainland China is sufficient to proceed. When only NS records indicate mainland China, Rule-Bot requires agreement across resolvers, two GeoIP datasets and a quorum of name servers. One NS IP alone is insufficient. Rule-Bot checks the domain again on confirmation and links to the GitHub commit on success.
 
 ### Group Membership Requirements
 

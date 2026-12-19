@@ -4,7 +4,6 @@ import hashlib
 import hmac
 import secrets
 
-
 _LOG_REFERENCE_KEY = secrets.token_bytes(32)
 
 

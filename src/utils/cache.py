@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from time import monotonic
-from typing import Generic, Optional, TypeVar
+from typing import Generic, TypeVar
 
 K = TypeVar("K")
 V = TypeVar("V")
@@ -19,7 +19,7 @@ class TTLCache(Generic[K, V]):
         self._data: OrderedDict[K, tuple[float, V]] = OrderedDict()
         self._next_cleanup = 0.0
 
-    def get(self, key: K) -> Optional[V]:
+    def get(self, key: K) -> V | None:
         if self.maxsize <= 0:
             return None
         now = monotonic()

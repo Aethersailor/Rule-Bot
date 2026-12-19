@@ -1,14 +1,16 @@
 """Minimal authenticated HTTP ingress for Rule-Bot Client domain submissions."""
 
+import asyncio
 import hmac
+import sqlite3
 import ssl
-import time
 from dataclasses import dataclass
-from typing import Optional
 
 from aiohttp import web
 from loguru import logger
+
 from ..utils.metrics import METRICS
+from ..utils.rate_limit import HourlyLimit
 
 
 @dataclass(frozen=True)
@@ -27,15 +29,14 @@ class RuleBotClientAPIServer:
     """Run the private and community listeners without exposing discovery routes."""
 
     MAX_REQUEST_HISTORY_SUBJECTS = 4096
-    REQUEST_HISTORY_CLEANUP_INTERVAL = 600
     MAX_CONCURRENT_SUBMISSIONS = 128
 
-    def __init__(self, config, handler_manager):
+    def __init__(self, config, submissions, token_service):
         self.config = config
-        self.handler_manager = handler_manager
+        self.submissions = submissions
+        self.token_service = token_service
         self._runners: list[web.AppRunner] = []
-        self._request_history: dict[tuple[str, str | int], list[float]] = {}
-        self._last_request_history_cleanup = 0.0
+        self._requests = HourlyLimit(self.MAX_REQUEST_HISTORY_SUBJECTS)
         self._active_submissions = 0
 
     async def start(self) -> None:
@@ -66,22 +67,26 @@ class RuleBotClientAPIServer:
                 )
             )
 
-        for listener in listeners:
-            await self._start_listener(listener)
+        try:
+            for listener in listeners:
+                await self._start_listener(listener)
+        except BaseException:
+            await self.stop()
+            raise
 
     async def _start_listener(self, listener: ListenerConfig) -> None:
         app = self._build_app(listener)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
-        site = web.TCPSite(
-            runner,
-            listener.host,
-            listener.port,
-            ssl_context=self._ssl_context(listener),
-        )
         try:
+            site = web.TCPSite(
+                runner,
+                listener.host,
+                listener.port,
+                ssl_context=self._ssl_context(listener),
+            )
             await site.start()
-        except Exception:
+        except BaseException:
             await runner.cleanup()
             raise
         self._runners.append(runner)
@@ -106,7 +111,7 @@ class RuleBotClientAPIServer:
                     response = web.Response(status=404, text="Not Found")
                 else:
                     raise
-            except Exception as error:
+            except (sqlite3.Error, OSError, RuntimeError) as error:
                 logger.warning(
                     "Rule-Bot Client API 请求处理失败: {}（异常正文不写入日志）",
                     type(error).__name__,
@@ -126,7 +131,7 @@ class RuleBotClientAPIServer:
         return app
 
     @staticmethod
-    def _ssl_context(listener: ListenerConfig) -> Optional[ssl.SSLContext]:
+    def _ssl_context(listener: ListenerConfig) -> ssl.SSLContext | None:
         if not listener.tls_cert_file:
             return None
         context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
@@ -149,13 +154,13 @@ class RuleBotClientAPIServer:
 
     async def _authenticate(
         self, request: web.Request, listener: ListenerConfig
-    ) -> Optional[str | int]:
+    ) -> str | int | None:
         token = self._bearer_token(request)
-        if not token:
+        if not token or not token.isascii():
             return None
         if listener.source == "rule_bot_client_private":
             return 0 if hmac.compare_digest(token, listener.static_token) else None
-        token_service = self.handler_manager.rule_bot_client_token_service
+        token_service = self.token_service
         return await token_service.verify(token) if token_service else None
 
     async def _handle_submission(
@@ -186,25 +191,35 @@ class RuleBotClientAPIServer:
             if listener.source == "rule_bot_client_private"
             else self.config.RULE_BOT_CLIENT_COMMUNITY_API_RATE_LIMIT_PER_HOUR
         )
-        if not self._consume_request_slot(listener.source, subject, max_requests):
+        if self._requests.reserve((listener.source, subject), max_requests) is None:
             return self._json_response("rate_limited", 429)
 
         if request.content_type != "application/json":
             return self._json_response("invalid_request", 400)
         try:
-            body = await request.json()
-        except (ValueError, TypeError):
+            async with asyncio.timeout(15):
+                body = await request.json()
+        except TimeoutError:
+            return self._json_response("temporary_error", 503)
+        except (
+            web.RequestPayloadError,
+            ValueError,
+            TypeError,
+            LookupError,
+            RecursionError,
+        ):
             return self._json_response("invalid_request", 400)
         if (
             not isinstance(body, dict)
             or set(body) != {"version", "domain"}
-            or body.get("version") != 1
+            or type(body.get("version")) is not int
+            or body["version"] != 1
             or not isinstance(body.get("domain"), str)
             or len(body["domain"]) > 253
         ):
             return self._json_response("invalid_request", 400)
 
-        result = await self.handler_manager.submit_rule_bot_client_domain(
+        result = await self.submissions.submit_rule_bot_client_domain(
             body["domain"],
             source=listener.source,
             rate_key=(f"{listener.source}:adds", subject),
@@ -234,52 +249,15 @@ class RuleBotClientAPIServer:
         headers = {"Retry-After": "300"} if http_status == 503 else {}
         return web.json_response(payload, status=http_status, headers=headers)
 
-    def _consume_request_slot(
-        self, source: str, subject: str | int, limit: int
-    ) -> bool:
-        key = (source, subject)
-        now = time.monotonic()
-        self._cleanup_request_history(now)
-        cutoff = now - 3600
-        history = [
-            timestamp
-            for timestamp in self._request_history.get(key, [])
-            if timestamp > cutoff
-        ]
-        if key not in self._request_history:
-            if len(self._request_history) >= self.MAX_REQUEST_HISTORY_SUBJECTS:
-                self._cleanup_request_history(now, force=True)
-            if len(self._request_history) >= self.MAX_REQUEST_HISTORY_SUBJECTS:
-                return False
-        if len(history) >= limit:
-            self._request_history[key] = history
-            return False
-        history.append(now)
-        self._request_history[key] = history
-        return True
-
-    def _cleanup_request_history(self, now: float, *, force: bool = False) -> None:
-        if (
-            not force
-            and now - self._last_request_history_cleanup
-            < self.REQUEST_HISTORY_CLEANUP_INTERVAL
-        ):
-            return
-        cutoff = now - 3600
-        for key, timestamps in list(self._request_history.items()):
-            current = [timestamp for timestamp in timestamps if timestamp > cutoff]
-            if current:
-                self._request_history[key] = current
-            else:
-                self._request_history.pop(key, None)
-        self._last_request_history_cleanup = now
-
     @staticmethod
     def _json_response(status: str, http_status: int) -> web.Response:
         return web.json_response(
             {"version": 1, "status": status},
             status=http_status,
             headers={"Cache-Control": "no-store"}
-            | ({"Retry-After": "300" if http_status == 503 else "60"}
-               if http_status in (429, 503) else {}),
+            | (
+                {"Retry-After": "300" if http_status == 503 else "60"}
+                if http_status in (429, 503)
+                else {}
+            ),
         )

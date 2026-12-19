@@ -4,7 +4,7 @@
 """
 
 import asyncio
-from typing import Optional
+
 from loguru import logger
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
@@ -19,14 +19,14 @@ class GroupService:
     """群组验证服务"""
 
     MEMBERSHIP_RETRY_CALLBACK = "membership_retry"
-    
+
     def __init__(self, config: Config, bot: Bot):
         self.config = config
         self.bot = bot
         self._group_check_enabled = bool(getattr(config, "GROUP_CHECK_ENABLED", False))
         self._announcement_group_id = getattr(config, "ANNOUNCEMENT_GROUP_ID", None)
         self._membership_cache = TTLCache[int, bool](2048, 300)
-    
+
     @staticmethod
     def _escape_markdown(text: str) -> str:
         if not text:
@@ -39,10 +39,10 @@ class GroupService:
         """Keep a complete dynamic value on one safe legacy-Markdown code line."""
         text = " ".join(str(value).split())
         return text.replace("\\", "\\\\").replace("`", "\\`")
-    
+
     async def check_user_in_group(
         self, user_id: int, *, force_refresh: bool = False
-    ) -> Optional[bool]:
+    ) -> bool | None:
         """检查用户是否在指定群组中"""
         if not self._group_check_enabled:
             return True  # 功能关闭时默认通过
@@ -53,13 +53,12 @@ class GroupService:
             cached = self._membership_cache.get(user_id)
             if cached is not None:
                 return cached
-        
+
         try:
             chat_member = await self.bot.get_chat_member(
-                chat_id=self.config.REQUIRED_GROUP_ID,
-                user_id=user_id
+                chat_id=self.config.REQUIRED_GROUP_ID, user_id=user_id
             )
-            
+
             # 检查用户状态
             is_member = chat_member.status in ("member", "administrator", "creator")
             if chat_member.status == "restricted":
@@ -78,7 +77,7 @@ class GroupService:
                         bot_member.status,
                     )
                     return None
-            
+
             logger.debug(
                 "群成员检查完成: user_ref={}, status={}, member={}",
                 log_reference(str(user_id)),
@@ -87,21 +86,23 @@ class GroupService:
             )
             return is_member
 
-        except TelegramError as e:
+        except (
+            TelegramError,
+            RuntimeError,
+            OSError,
+            AttributeError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            # PTB can raise AttributeError for a null getChatMember result.
             logger.warning(
                 "群成员检查失败: user_ref={}, error_type={}",
                 log_reference(str(user_id)),
-                type(e).__name__,
+                type(exc).__name__,
             )
             return None
-        except Exception as e:
-            logger.warning(
-                "群成员检查异常: user_ref={}, error_type={}",
-                log_reference(str(user_id)),
-                type(e).__name__,
-            )
-            return None
-    
+
     @staticmethod
     def get_verification_error_message() -> str:
         return (
@@ -131,9 +132,7 @@ class GroupService:
         keyboard = []
         group_link = str(getattr(self.config, "REQUIRED_GROUP_LINK", "")).strip()
         if group_link:
-            keyboard.append(
-                [InlineKeyboardButton("📢 加入群组", url=group_link)]
-            )
+            keyboard.append([InlineKeyboardButton("📢 加入群组", url=group_link)])
         keyboard.append(
             [
                 InlineKeyboardButton(
@@ -155,9 +154,9 @@ class GroupService:
         if not self._announcement_group_id:
             return False
 
-        short_sha = "".join(
-            char for char in str(commit_sha or "") if char.isalnum()
-        )[:8]
+        short_sha = "".join(char for char in str(commit_sha or "") if char.isalnum())[
+            :8
+        ]
         group_ref = log_reference(str(self._announcement_group_id))
         safe_domain = self._escape_inline_code(domain)
         message = "📣 *直连规则已更新*\n\n"
@@ -169,9 +168,7 @@ class GroupService:
         reply_markup = None
         if commit_url:
             link_label = (
-                f"🔗 查看提交 {short_sha}"
-                if short_sha
-                else "🔗 查看 GitHub 提交"
+                f"🔗 查看提交 {short_sha}" if short_sha else "🔗 查看 GitHub 提交"
             )
             reply_markup = InlineKeyboardMarkup(
                 [[InlineKeyboardButton(link_label, url=commit_url)]]
@@ -202,18 +199,19 @@ class GroupService:
                 group_ref,
                 log_reference(domain),
             )
-        except TelegramError as e:
+        except (
+            TelegramError,
+            RuntimeError,
+            OSError,
+            AttributeError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as exc:
             logger.warning(
                 "群组播报失败，不影响规则提交: group_ref={}, domain_ref={}, error_type={}",
                 group_ref,
                 log_reference(domain),
-                type(e).__name__,
-            )
-        except Exception as e:
-            logger.warning(
-                "群组播报异常，不影响规则提交: group_ref={}, domain_ref={}, error_type={}",
-                group_ref,
-                log_reference(domain),
-                type(e).__name__,
+                type(exc).__name__,
             )
         return False

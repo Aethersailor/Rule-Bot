@@ -5,26 +5,34 @@
 import os
 import re
 from pathlib import Path
-from typing import Optional, Dict
 from urllib.parse import urlparse
+
 from loguru import logger
+
+
+class ConfigError(ValueError):
+    """A diagnostic safe to show without including any configured values."""
 
 
 class Config:
     """配置类"""
-    
+
     def __init__(self):
         # Telegram配置
         self.TELEGRAM_BOT_TOKEN = self._get_env_required("TELEGRAM_BOT_TOKEN")
-        
+
         # GitHub配置
         self.GITHUB_TOKEN = self._get_env_required("GITHUB_TOKEN")
         self.GITHUB_REPO = self._get_env_required("GITHUB_REPO")
-        self.GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "").strip()  # 可选，默认使用仓库默认分支
+        self.GITHUB_BRANCH = os.getenv(
+            "GITHUB_BRANCH", ""
+        ).strip()  # 可选，默认使用仓库默认分支
         # 强制使用Rule-Bot身份，只允许自定义邮箱
         self.GITHUB_COMMIT_NAME = "Rule-Bot"
-        self.GITHUB_COMMIT_EMAIL = os.getenv("GITHUB_COMMIT_EMAIL", "noreply@users.noreply.github.com")
-        
+        self.GITHUB_COMMIT_EMAIL = os.getenv(
+            "GITHUB_COMMIT_EMAIL", "noreply@users.noreply.github.com"
+        )
+
         # 规则文件配置
         self.DIRECT_RULE_FILE = self._get_env_required("DIRECT_RULE_FILE")
 
@@ -72,9 +80,9 @@ class Config:
         self.RULE_BOT_CLIENT_COMMUNITY_API_PATH = self._parse_api_path(
             "RULE_BOT_CLIENT_COMMUNITY_API_PATH"
         )
-        self.RULE_BOT_CLIENT_COMMUNITY_API_BASE_URL = os.getenv(
-            "RULE_BOT_CLIENT_COMMUNITY_API_BASE_URL", ""
-        ).strip().rstrip("/")
+        self.RULE_BOT_CLIENT_COMMUNITY_API_BASE_URL = (
+            os.getenv("RULE_BOT_CLIENT_COMMUNITY_API_BASE_URL", "").strip().rstrip("/")
+        )
         self.RULE_BOT_CLIENT_COMMUNITY_API_RATE_LIMIT_PER_HOUR = self._parse_int_env(
             "RULE_BOT_CLIENT_COMMUNITY_API_RATE_LIMIT_PER_HOUR", 50, min_value=1
         )
@@ -90,27 +98,51 @@ class Config:
         self.RULE_BOT_CLIENT_COMMUNITY_TOKEN_TTL_DAYS = self._parse_int_env(
             "RULE_BOT_CLIENT_COMMUNITY_TOKEN_TTL_DAYS", 90, min_value=1, max_value=365
         )
-        token_database = os.getenv("RULE_BOT_CLIENT_COMMUNITY_TOKEN_DATABASE", "").strip()
-        self.RULE_BOT_CLIENT_COMMUNITY_TOKEN_DATABASE = Path(token_database) if token_database else None
+        token_database = os.getenv(
+            "RULE_BOT_CLIENT_COMMUNITY_TOKEN_DATABASE", ""
+        ).strip()
+        self.RULE_BOT_CLIENT_COMMUNITY_TOKEN_DATABASE = (
+            Path(token_database) if token_database else None
+        )
 
         # 性能与缓存配置
         self.DNS_CACHE_TTL = self._parse_int_env("DNS_CACHE_TTL", 60, min_value=0)
         self.DNS_CACHE_SIZE = self._parse_int_env("DNS_CACHE_SIZE", 1024, min_value=0)
         self.NS_CACHE_TTL = self._parse_int_env("NS_CACHE_TTL", 300, min_value=0)
         self.NS_CACHE_SIZE = self._parse_int_env("NS_CACHE_SIZE", 512, min_value=0)
-        self.DNS_MAX_CONCURRENCY = self._parse_int_env("DNS_MAX_CONCURRENCY", 20, min_value=1)
+        self.DNS_MAX_CONCURRENCY = self._parse_int_env(
+            "DNS_MAX_CONCURRENCY", 20, min_value=1
+        )
         self.DNS_CONN_LIMIT = self._parse_int_env("DNS_CONN_LIMIT", 30, min_value=1)
-        self.DNS_CONN_LIMIT_PER_HOST = self._parse_int_env("DNS_CONN_LIMIT_PER_HOST", 10, min_value=1)
-        self.DNS_TIMEOUT_TOTAL = self._parse_int_env("DNS_TIMEOUT_TOTAL", 10, min_value=1)
-        self.DNS_TIMEOUT_CONNECT = self._parse_int_env("DNS_TIMEOUT_CONNECT", 3, min_value=1)
+        self.DNS_CONN_LIMIT_PER_HOST = self._parse_int_env(
+            "DNS_CONN_LIMIT_PER_HOST", 10, min_value=1
+        )
+        self.DNS_TIMEOUT_TOTAL = self._parse_int_env(
+            "DNS_TIMEOUT_TOTAL", 10, min_value=1
+        )
+        self.DNS_TIMEOUT_CONNECT = self._parse_int_env(
+            "DNS_TIMEOUT_CONNECT", 3, min_value=1
+        )
 
-        self.GEOSITE_CACHE_TTL = self._parse_int_env("GEOSITE_CACHE_TTL", 3600, min_value=0)
-        self.GEOSITE_CACHE_SIZE = self._parse_int_env("GEOSITE_CACHE_SIZE", 2048, min_value=0)
-        self.GEOIP_CACHE_TTL = self._parse_int_env("GEOIP_CACHE_TTL", 21600, min_value=0)
-        self.GEOIP_CACHE_SIZE = self._parse_int_env("GEOIP_CACHE_SIZE", 4096, min_value=0)
+        self.GEOSITE_CACHE_TTL = self._parse_int_env(
+            "GEOSITE_CACHE_TTL", 3600, min_value=0
+        )
+        self.GEOSITE_CACHE_SIZE = self._parse_int_env(
+            "GEOSITE_CACHE_SIZE", 2048, min_value=0
+        )
+        self.GEOIP_CACHE_TTL = self._parse_int_env(
+            "GEOIP_CACHE_TTL", 21600, min_value=0
+        )
+        self.GEOIP_CACHE_SIZE = self._parse_int_env(
+            "GEOIP_CACHE_SIZE", 4096, min_value=0
+        )
 
-        self.GITHUB_FILE_CACHE_TTL = self._parse_int_env("GITHUB_FILE_CACHE_TTL", 60, min_value=0)
-        self.GITHUB_FILE_CACHE_SIZE = self._parse_int_env("GITHUB_FILE_CACHE_SIZE", 4, min_value=0)
+        self.GITHUB_FILE_CACHE_TTL = self._parse_int_env(
+            "GITHUB_FILE_CACHE_TTL", 60, min_value=0
+        )
+        self.GITHUB_FILE_CACHE_SIZE = self._parse_int_env(
+            "GITHUB_FILE_CACHE_SIZE", 4, min_value=0
+        )
 
         # 普通私聊和社区 Token 签发共用验证群组
         required_group_id_raw = os.getenv("REQUIRED_GROUP_ID", "").strip()
@@ -118,27 +150,33 @@ class Config:
         self.REQUIRED_GROUP_LINK = os.getenv("REQUIRED_GROUP_LINK", "").strip()
         self.REQUIRED_GROUP_ID = self._parse_required_group_id(required_group_id_raw)
         self.GROUP_CHECK_ENABLED = bool(
-            self.REQUIRED_GROUP_ID and self.REQUIRED_GROUP_NAME and self.REQUIRED_GROUP_LINK
+            self.REQUIRED_GROUP_ID
+            and self.REQUIRED_GROUP_NAME
+            and self.REQUIRED_GROUP_LINK
         )
         if required_group_id_raw and not self.REQUIRED_GROUP_ID:
             logger.warning("REQUIRED_GROUP_ID 格式无效（原始值不写入日志）")
         if self.REQUIRED_GROUP_ID and not self.GROUP_CHECK_ENABLED:
-            logger.warning("群组验证已关闭：REQUIRED_GROUP_NAME 或 REQUIRED_GROUP_LINK 未配置")
+            logger.warning(
+                "群组验证已关闭：REQUIRED_GROUP_NAME 或 REQUIRED_GROUP_LINK 未配置"
+            )
 
         self.TELEGRAM_PRIVATE_CHAT_REQUIRE_GROUP = self._parse_bool_env(
             "TELEGRAM_PRIVATE_CHAT_REQUIRE_GROUP", self.GROUP_CHECK_ENABLED
         )
         if self.TELEGRAM_PRIVATE_CHAT_REQUIRE_GROUP and not self.GROUP_CHECK_ENABLED:
-            raise ValueError(
+            raise ConfigError(
                 "TELEGRAM_PRIVATE_CHAT_REQUIRE_GROUP requires REQUIRED_GROUP_ID, "
                 "REQUIRED_GROUP_NAME and REQUIRED_GROUP_LINK"
             )
 
         self._validate_rule_bot_client_config()
-        
+
         # 群组工作模式配置（允许机器人在这些群组中直接响应 @提及）
         # 支持逗号分隔的多个群组 ID，例如：-1001234567890,-1009876543210
-        self.ALLOWED_GROUP_IDS = self._parse_group_ids(os.getenv("ALLOWED_GROUP_IDS", ""))
+        self.ALLOWED_GROUP_IDS = self._parse_group_ids(
+            os.getenv("ALLOWED_GROUP_IDS", "")
+        )
 
         # 私聊成功提交后的群组播报（独立配置，避免改变现有群组行为）
         announcement_group_id_raw = os.getenv("ANNOUNCEMENT_GROUP_ID", "").strip()
@@ -155,7 +193,7 @@ class Config:
             logger.info("已加载 {} 个管理员 ID", len(self.ADMIN_USER_IDS))
         else:
             logger.info("未配置管理员 IDs（ADMIN_USER_IDS）")
-        
+
         # 数据源URL
         # 使用 Aethersailor GeoIP 数据库
         self.GEOIP_URLS = [
@@ -178,40 +216,38 @@ class Config:
             "https://testingcf.jsdelivr.net/gh/Aethersailor/geoip@release/text/cn-ipv4.txt",
         ]
         self.GEOSITE_URL = "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/refs/heads/release/direct-list.txt"
-        
+
         # DoH服务器配置
         # 用于A记录查询（使用国内服务器获得准确的中国IP）
         default_doh_servers = {
             "alibaba": "https://dns.alidns.com/dns-query",
             "tencent": "https://doh.pub/dns-query",
-            "cloudflare": "https://cloudflare-dns.com/dns-query"
+            "cloudflare": "https://cloudflare-dns.com/dns-query",
         }
         self.DOH_SERVERS = self._parse_doh_servers(
-            os.getenv("DOH_SERVERS", ""),
-            default_doh_servers
+            os.getenv("DOH_SERVERS", ""), default_doh_servers
         )
-        
+
         # 用于NS记录查询（使用国际服务器避免审查）
         default_ns_doh_servers = {
             "cloudflare": "https://cloudflare-dns.com/dns-query",
             "google": "https://dns.google/dns-query",
-            "quad9": "https://dns.quad9.net/dns-query"
+            "quad9": "https://dns.quad9.net/dns-query",
         }
         self.NS_DOH_SERVERS = self._parse_doh_servers(
-            os.getenv("NS_DOH_SERVERS", ""),
-            default_ns_doh_servers
+            os.getenv("NS_DOH_SERVERS", ""), default_ns_doh_servers
         )
-        
+
         # 数据更新间隔（秒）
         self.DATA_UPDATE_INTERVAL = self._parse_update_interval(
             os.getenv("DATA_UPDATE_INTERVAL", "")
         )
-    
+
     def _get_env_required(self, key: str) -> str:
         """获取必需的环境变量"""
         value = os.getenv(key)
         if not value:
-            raise ValueError(f"Required environment variable {key} is not set")
+            raise ConfigError(f"Required environment variable {key} is not set")
         return value
 
     def _read_secret(self, key: str) -> str:
@@ -219,13 +255,13 @@ class Config:
         value = os.getenv(key, "").strip()
         file_path = os.getenv(f"{key}_FILE", "").strip()
         if value and file_path:
-            raise ValueError(f"{key} and {key}_FILE cannot both be set")
+            raise ConfigError(f"{key} and {key}_FILE cannot both be set")
         if not file_path:
             return value
         try:
             return Path(file_path).read_text(encoding="utf-8").strip()
-        except OSError as error:
-            raise ValueError(f"Unable to read {key}_FILE") from error
+        except (OSError, UnicodeError) as error:
+            raise ConfigError(f"Unable to read {key}_FILE") from error
 
     def _parse_bool_env(self, key: str, default: bool) -> bool:
         raw = os.getenv(key, "").strip().lower()
@@ -235,30 +271,38 @@ class Config:
             return True
         if raw in {"0", "false", "no", "off"}:
             return False
-        raise ValueError(f"Invalid boolean value for {key}")
+        raise ConfigError(f"Invalid boolean value for {key}")
 
     def _parse_api_path(self, key: str) -> str:
         path = os.getenv(key, "").strip()
         if not path:
             return ""
         if not re.fullmatch(r"/[A-Za-z0-9/_-]{12,200}", path):
-            raise ValueError(f"Invalid hidden API path for {key}")
+            raise ConfigError(f"Invalid hidden API path for {key}")
         return path
 
     def _validate_rule_bot_client_config(self) -> None:
         if self.RULE_BOT_CLIENT_PRIVATE_API_ENABLED:
             if not self.RULE_BOT_CLIENT_PRIVATE_API_PATH:
-                raise ValueError("RULE_BOT_CLIENT_PRIVATE_API_PATH is required")
+                raise ConfigError("RULE_BOT_CLIENT_PRIVATE_API_PATH is required")
             if len(self.RULE_BOT_CLIENT_PRIVATE_API_TOKEN) < 32:
-                raise ValueError("RULE_BOT_CLIENT_PRIVATE_API_TOKEN must be at least 32 characters")
+                raise ConfigError(
+                    "RULE_BOT_CLIENT_PRIVATE_API_TOKEN must be at least 32 characters"
+                )
         if self.RULE_BOT_CLIENT_COMMUNITY_API_ENABLED:
             if not self.RULE_BOT_CLIENT_COMMUNITY_API_PATH:
-                raise ValueError("RULE_BOT_CLIENT_COMMUNITY_API_PATH is required")
+                raise ConfigError("RULE_BOT_CLIENT_COMMUNITY_API_PATH is required")
             if len(self.RULE_BOT_CLIENT_COMMUNITY_TOKEN_SIGNING_KEY) < 32:
-                raise ValueError("RULE_BOT_CLIENT_COMMUNITY_TOKEN_SIGNING_KEY must be at least 32 characters")
-            parsed_base_url = urlparse(self.RULE_BOT_CLIENT_COMMUNITY_API_BASE_URL)
+                raise ConfigError(
+                    "RULE_BOT_CLIENT_COMMUNITY_TOKEN_SIGNING_KEY must be at least 32 characters"
+                )
+            try:
+                parsed_base_url = urlparse(self.RULE_BOT_CLIENT_COMMUNITY_API_BASE_URL)
+            except ValueError:
+                parsed_base_url = None
             if (
-                parsed_base_url.scheme not in {"http", "https"}
+                parsed_base_url is None
+                or parsed_base_url.scheme not in {"http", "https"}
                 or not parsed_base_url.netloc
                 or parsed_base_url.username is not None
                 or parsed_base_url.password is not None
@@ -266,32 +310,41 @@ class Config:
                 or parsed_base_url.fragment
                 or parsed_base_url.path not in {"", "/"}
             ):
-                raise ValueError("RULE_BOT_CLIENT_COMMUNITY_API_BASE_URL must be an HTTP(S) origin")
-            if self.RULE_BOT_CLIENT_COMMUNITY_TOKEN_REQUIRE_GROUP and not self.GROUP_CHECK_ENABLED:
-                raise ValueError(
+                raise ConfigError(
+                    "RULE_BOT_CLIENT_COMMUNITY_API_BASE_URL must be an HTTP(S) origin"
+                )
+            if (
+                self.RULE_BOT_CLIENT_COMMUNITY_TOKEN_REQUIRE_GROUP
+                and not self.GROUP_CHECK_ENABLED
+            ):
+                raise ConfigError(
                     "Rule-Bot Client Community API requires group membership verification"
                 )
         if (
             self.RULE_BOT_CLIENT_PRIVATE_API_ENABLED
             and self.RULE_BOT_CLIENT_COMMUNITY_API_ENABLED
-            and self.RULE_BOT_CLIENT_PRIVATE_API_HOST == self.RULE_BOT_CLIENT_COMMUNITY_API_HOST
-            and self.RULE_BOT_CLIENT_PRIVATE_API_PORT == self.RULE_BOT_CLIENT_COMMUNITY_API_PORT
+            and self.RULE_BOT_CLIENT_PRIVATE_API_HOST
+            == self.RULE_BOT_CLIENT_COMMUNITY_API_HOST
+            and self.RULE_BOT_CLIENT_PRIVATE_API_PORT
+            == self.RULE_BOT_CLIENT_COMMUNITY_API_PORT
         ):
-            raise ValueError(
+            raise ConfigError(
                 "Rule-Bot Client private and community APIs cannot share one listener"
             )
         for prefix in ("RULE_BOT_CLIENT_PRIVATE_API", "RULE_BOT_CLIENT_COMMUNITY_API"):
             certificate = getattr(self, f"{prefix}_TLS_CERT_FILE")
             key = getattr(self, f"{prefix}_TLS_KEY_FILE")
             if bool(certificate) != bool(key):
-                raise ValueError(f"{prefix}_TLS_CERT_FILE and TLS_KEY_FILE must be set together")
+                raise ConfigError(
+                    f"{prefix}_TLS_CERT_FILE and TLS_KEY_FILE must be set together"
+                )
 
     def _parse_group_ids(self, ids_str: str) -> list:
         """解析群组 ID 列表
-        
+
         Args:
             ids_str: 逗号分隔的群组 ID 字符串
-            
+
         Returns:
             群组 ID 整数列表
         """
@@ -330,7 +383,7 @@ class Config:
                 logger.warning("ADMIN_USER_IDS 包含无效条目（原始值不写入日志）")
         return user_ids
 
-    def _parse_required_group_id(self, group_id_raw: str) -> Optional[int]:
+    def _parse_required_group_id(self, group_id_raw: str) -> int | None:
         """解析必需群组 ID"""
         if not group_id_raw:
             return None
@@ -350,15 +403,19 @@ class Config:
                 raise ValueError
             return interval
         except ValueError:
-            logger.warning(f"无效的 DATA_UPDATE_INTERVAL: {value}，使用默认值 {default_interval}")
+            logger.warning(
+                f"无效的 DATA_UPDATE_INTERVAL，使用默认值 {default_interval}"
+            )
             return default_interval
 
-    def _parse_doh_servers(self, value: str, defaults: Dict[str, str]) -> Dict[str, str]:
+    def _parse_doh_servers(
+        self, value: str, defaults: dict[str, str]
+    ) -> dict[str, str]:
         """解析 DOH 服务器配置"""
         if not value.strip():
             return defaults
 
-        servers: Dict[str, str] = {}
+        servers: dict[str, str] = {}
         parts = [item.strip() for item in value.split(",") if item.strip()]
         for index, part in enumerate(parts, 1):
             if "=" in part:
@@ -370,7 +427,7 @@ class Config:
 
             url = url.strip()
             if not url.startswith("https://"):
-                logger.warning(f"无效的 DOH 服务器地址（必须是 https://）: {url}")
+                logger.warning("无效的 DOH 服务器地址（必须是 https://）")
                 continue
             servers[name] = url
 
@@ -384,8 +441,8 @@ class Config:
         self,
         key: str,
         default: int,
-        min_value: Optional[int] = None,
-        max_value: Optional[int] = None
+        min_value: int | None = None,
+        max_value: int | None = None,
     ) -> int:
         raw = os.getenv(key, "").strip()
         if not raw:
@@ -393,7 +450,7 @@ class Config:
         try:
             value = int(raw)
         except ValueError:
-            logger.warning(f"无效的 {key}: {raw}，使用默认值 {default}")
+            logger.warning(f"无效的 {key}，使用默认值 {default}")
             return default
         if min_value is not None and value < min_value:
             logger.warning(f"{key} 小于最小值 {min_value}，使用默认值 {default}")

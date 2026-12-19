@@ -27,7 +27,7 @@ try:
     if libc_name:
         _LIBC = ctypes.CDLL(libc_name)
         _HAS_MALLOC_TRIM = hasattr(_LIBC, "malloc_trim")
-except Exception:
+except OSError:
     _LIBC = None
     _HAS_MALLOC_TRIM = False
 
@@ -42,6 +42,6 @@ def trim_memory(reason: str = "") -> bool:
         if result and reason:
             logger.debug(f"已触发内存回收: {reason}")
         return bool(result)
-    except Exception as e:
-        logger.debug(f"触发内存回收失败: {e}")
+    except (OSError, ctypes.ArgumentError) as exc:
+        logger.debug("触发内存回收失败: {}", type(exc).__name__)
         return False

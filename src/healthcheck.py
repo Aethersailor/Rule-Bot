@@ -7,7 +7,6 @@ import sys
 import time
 from pathlib import Path
 
-
 HEALTH_PATH = Path(os.getenv("RULE_BOT_HEALTH_PATH", "/tmp/rule-bot-health"))
 MAX_HEARTBEAT_AGE = int(os.getenv("RULE_BOT_HEALTH_MAX_AGE", "90"))
 

@@ -1,27 +1,27 @@
-"""
-数据管理模块
-负责下载和管理 GeoIP、GeoSite 数据
-"""
+"""下载、验证并热更新 GeoIP 和 GeoSite 数据。"""
 
 import asyncio
-import aiohttp
 import hashlib
 import ipaddress
 import json
 import re
-import threading
-import time
 import tempfile
-from datetime import datetime, timedelta, timezone
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from os import stat_result
 from pathlib import Path
-from typing import Set, List, Pattern, Optional, Tuple, Dict, Any, Awaitable, Callable
+from re import Pattern
+from typing import Any
+
+import aiohttp
 from loguru import logger
 
 from .config import Config
 from .utils.cache import TTLCache
-from .utils.metrics import METRICS
 from .utils.memory import trim_memory
-
+from .utils.metrics import METRICS
 
 MAX_DOWNLOAD_BYTES = {
     "geoip": 64 * 1024 * 1024,
@@ -33,27 +33,70 @@ MAX_DOWNLOAD_BYTES = {
 # Bump when the semantic validators change. Cached metrics are usable only for
 # the exact validated bytes, label and schema; integrity is checked every time.
 VALIDATION_CACHE_VERSION = 1
+_COUNTRY_CODE = re.compile(r"[A-Z]{2}")
+_INVALID_GEOSITE_DOMAIN = re.compile(r"""[\s<>{}\[\]"'\\/:]""")
+
+
+@dataclass(frozen=True)
+class _Source:
+    label: str
+    path: Path
+    meta_path: Path
+    urls: list[str]
+
+
+@dataclass(frozen=True)
+class _LocalData:
+    digest: str
+    metric: int
+    meta: dict
+    stat: stat_result
+
+    def unchanged(self, path: Path) -> bool:
+        try:
+            current = path.stat()
+        except OSError:
+            return False
+        return (
+            current.st_ino == self.stat.st_ino
+            and current.st_size == self.stat.st_size
+            and current.st_mtime_ns == self.stat.st_mtime_ns
+            and current.st_ctime_ns == self.stat.st_ctime_ns
+        )
+
+    def fresh(self, source: _Source, interval: int) -> bool:
+        # 304 和相同内容的 200 也算成功检查，文件本身无需改写。
+        now = time.time()
+        checked = self.stat.st_mtime
+        if self.meta.get("source") in source.urls:
+            try:
+                updated = datetime.fromisoformat(self.meta["updated_at"]).timestamp()
+                if checked <= updated <= now:
+                    checked = updated
+            except (KeyError, ValueError, TypeError, OverflowError, OSError):
+                pass
+        return 0 <= now - checked <= interval
 
 
 class DataManager:
     """数据管理器"""
-    
+
     def __init__(self, config: Config):
         self.config = config
-        self.geosite_exact_domains: Set[str] = set()
-        self.geosite_suffixes: Set[str] = set()
-        self.geosite_keywords: List[str] = []
-        self.geosite_regex_patterns: List[Pattern[str]] = []
-        self._data_lock = threading.RLock()
-        self._update_lock = threading.Lock()
-        self._scheduler_task: Optional[asyncio.Task] = None
-        self._session: Optional[aiohttp.ClientSession] = None
-        self._update_callbacks: List[Callable[[Dict[str, bool]], Awaitable[None]]] = []
+        self.geosite_exact_domains: set[str] = set()
+        self.geosite_suffixes: set[str] = set()
+        self.geosite_keywords: list[str] = []
+        self.geosite_regex_patterns: list[Pattern[str]] = []
+        self._update_lock = asyncio.Lock()
+        self._loaded_hashes: dict[str, str | None] = {}
+        self.baseline_available = False
+        self._scheduler_task: asyncio.Task | None = None
+        self._session: aiohttp.ClientSession | None = None
+        self._update_callbacks: list[Callable[[dict[str, bool]], Awaitable[None]]] = []
         self._geosite_cache = TTLCache(
-            config.GEOSITE_CACHE_SIZE,
-            config.GEOSITE_CACHE_TTL
+            config.GEOSITE_CACHE_SIZE, config.GEOSITE_CACHE_TTL
         )
-        self._geosite_stamp: Optional[Tuple[int, int]] = None
+        self._geosite_ready = False
         # 默认使用容器内目录，不强制持久化
         self.data_dir = self._resolve_data_dir()
         logger.info("数据目录: {}", self.data_dir)
@@ -61,13 +104,34 @@ class DataManager:
         self.geoip_baseline_file = self.data_dir / "geoip" / "GeoLite2-Country.mmdb"
         self.cn_ipv4_file = self.data_dir / "geoip" / "cn-ipv4.txt"
         self.geosite_file = self.data_dir / "geosite" / "direct-list.txt"
-        self.geoip_meta = self.geoip_file.with_suffix(self.geoip_file.suffix + ".meta.json")
+        self.geoip_meta = self.geoip_file.with_suffix(
+            self.geoip_file.suffix + ".meta.json"
+        )
         self.geoip_baseline_meta = self.geoip_baseline_file.with_suffix(
             self.geoip_baseline_file.suffix + ".meta.json"
         )
-        self.cn_ipv4_meta = self.cn_ipv4_file.with_suffix(self.cn_ipv4_file.suffix + ".meta.json")
-        self.geosite_meta = self.geosite_file.with_suffix(self.geosite_file.suffix + ".meta.json")
-        
+        self.cn_ipv4_meta = self.cn_ipv4_file.with_suffix(
+            self.cn_ipv4_file.suffix + ".meta.json"
+        )
+        self.geosite_meta = self.geosite_file.with_suffix(
+            self.geosite_file.suffix + ".meta.json"
+        )
+        self._sources = (
+            _Source("geoip", self.geoip_file, self.geoip_meta, config.GEOIP_URLS),
+            _Source(
+                "geoip_baseline",
+                self.geoip_baseline_file,
+                self.geoip_baseline_meta,
+                config.GEOIP_BASELINE_URLS,
+            ),
+            _Source(
+                "cn_ipv4", self.cn_ipv4_file, self.cn_ipv4_meta, config.CN_IPV4_URLS
+            ),
+            _Source(
+                "geosite", self.geosite_file, self.geosite_meta, [config.GEOSITE_URL]
+            ),
+        )
+
         # 确保目录存在
         self.data_dir.mkdir(parents=True, exist_ok=True)
         (self.data_dir / "geoip").mkdir(parents=True, exist_ok=True)
@@ -85,7 +149,7 @@ class DataManager:
         try:
             preferred.mkdir(parents=True, exist_ok=True)
             return preferred
-        except Exception as e:
+        except OSError as e:
             logger.warning("默认数据目录不可用: {} ({})，改用临时目录", preferred, e)
 
         fallback = Path(tempfile.gettempdir()) / "rule-bot"
@@ -96,14 +160,10 @@ class DataManager:
         if self._session and not self._session.closed:
             return self._session
         connector = aiohttp.TCPConnector(
-            limit=4,
-            limit_per_host=2,
-            ttl_dns_cache=300,
-            use_dns_cache=True
+            limit=4, limit_per_host=2, ttl_dns_cache=300, use_dns_cache=True
         )
         self._session = aiohttp.ClientSession(
-            connector=connector,
-            timeout=aiohttp.ClientTimeout(total=60, connect=10)
+            connector=connector, timeout=aiohttp.ClientTimeout(total=60, connect=10)
         )
         return self._session
 
@@ -124,369 +184,162 @@ class DataManager:
 
     def register_update_callback(
         self,
-        callback: Callable[[Dict[str, bool]], Awaitable[None]],
+        callback: Callable[[dict[str, bool]], Awaitable[None]],
     ) -> None:
         """Register a listener that reloads services after atomic data updates."""
         if callback not in self._update_callbacks:
             self._update_callbacks.append(callback)
 
-    async def _notify_updates(self, changes: Dict[str, bool]) -> None:
-        if not any(changes.values()):
-            return
+    async def _notify_updates(self, changes: dict[str, bool]) -> bool:
+        success = True
         for callback in list(self._update_callbacks):
             try:
                 await callback(changes)
-            except Exception as e:
-                logger.error("数据更新回调失败: {}", e)
-    
+            except (OSError, ValueError, RuntimeError) as error:
+                success = False
+                logger.error("数据更新回调失败，下轮重试: {}", error)
+        return success
+
     async def initialize(self):
-        """初始化数据管理器"""
         try:
-            # 初始下载数据
             await self._download_initial_data()
-            
-            # 启动定时更新任务
             self._start_scheduled_updates()
-            
             logger.info("数据管理器初始化完成")
-            
-        except Exception as e:
-            logger.error(f"数据管理器初始化失败: {e}")
+        except (Exception, asyncio.CancelledError):
             await self.close()
             raise
-    
-    async def _download_initial_data(self):
-        """初始下载数据"""
+
+    async def _refresh_source(self, source: _Source, initial: bool) -> str | None:
+        """每轮仅校验一次本地文件。即使尚未过期，损坏的数据也必须重新下载。"""
+        local = await asyncio.to_thread(self._inspect_existing_data, source)
+        if initial and local and local.fresh(source, self.config.DATA_UPDATE_INTERVAL):
+            return local.digest
         try:
-            # 启动时先验证持久化数据；即使文件仍在更新周期内，损坏数据也必须重下。
-            inspections = await asyncio.gather(
-                asyncio.to_thread(
-                    self._inspect_existing_data,
-                    self.geoip_file,
-                    "geoip",
-                    self.geoip_meta,
-                ),
-                asyncio.to_thread(
-                    self._inspect_existing_data,
-                    self.geoip_baseline_file,
-                    "geoip_baseline",
-                    self.geoip_baseline_meta,
-                ),
-                asyncio.to_thread(
-                    self._inspect_existing_data,
-                    self.cn_ipv4_file,
-                    "cn_ipv4",
-                    self.cn_ipv4_meta,
-                ),
-                asyncio.to_thread(
-                    self._inspect_existing_data,
-                    self.geosite_file,
-                    "geosite",
-                    self.geosite_meta,
-                ),
-            )
-            existing_valid = {
-                label: inspection[0]
-                for label, inspection in zip(
-                    ("geoip", "geoip_baseline", "cn_ipv4", "geosite"),
-                    inspections,
+            return await self._download_with_fallback(source, local)
+        except (RuntimeError, OSError, aiohttp.ClientError) as error:
+            if local and local.unchanged(source.path):
+                logger.warning(
+                    "{} 更新失败，继续使用已验证的本地数据: {}", source.label, error
                 )
-            }
-            need_geoip = not existing_valid["geoip"] or self._is_file_outdated(
-                self.geoip_file,
-                self.config.DATA_UPDATE_INTERVAL
-            )
-            need_cn_ipv4 = not existing_valid["cn_ipv4"] or self._is_file_outdated(
-                self.cn_ipv4_file,
-                self.config.DATA_UPDATE_INTERVAL
-            )
-            need_geoip_baseline = not existing_valid[
-                "geoip_baseline"
-            ] or self._is_file_outdated(
-                self.geoip_baseline_file,
-                self.config.DATA_UPDATE_INTERVAL,
-            )
-            need_geosite = not existing_valid["geosite"] or self._is_file_outdated(
-                self.geosite_file,
-                self.config.DATA_UPDATE_INTERVAL
-            )
-            
-            requests = []
-            labels = []
-            if need_geoip:
-                logger.info("下载 GeoIP 数据...")
-                labels.append("geoip")
-                requests.append(self._download_geoip())
-            if need_geoip_baseline:
-                logger.info("下载 GeoIP 严格基线数据...")
-                labels.append("geoip_baseline")
-                requests.append(self._download_geoip_baseline())
-            if need_cn_ipv4:
-                logger.info("下载中国 IPv4 CIDR 数据...")
-                labels.append("cn_ipv4")
-                requests.append(self._download_cn_ipv4())
-            if need_geosite:
-                logger.info("下载 GeoSite 数据...")
-                labels.append("geosite")
-                requests.append(self._download_geosite())
+                return local.digest
+            logger.warning("{} 暂无可用的本地数据: {}", source.label, error)
+            return None
 
-            changes = {
-                "geoip": False,
-                "geoip_baseline": False,
-                "cn_ipv4": False,
-                "geosite": False,
-            }
-            if requests:
-                results = await asyncio.gather(*requests, return_exceptions=True)
-                missing_failures = []
-                for label, result in zip(labels, results):
-                    if isinstance(result, BaseException):
-                        if existing_valid[label]:
-                            logger.warning("{} 更新失败，继续使用现有数据: {}", label, result)
-                        elif label == "geoip_baseline":
-                            # The service can safely start without the optional
-                            # baseline: strict NS-only admission then fails
-                            # closed until a scheduled refresh succeeds.
-                            logger.warning(
-                                "{} 初始下载失败，NS 严格判定暂不可用: {}",
-                                label,
-                                result,
-                            )
-                        else:
-                            missing_failures.append(f"{label}: {result}")
-                    else:
-                        changes[label] = bool(result)
-                if missing_failures:
-                    raise RuntimeError("; ".join(missing_failures))
+    async def _refresh_sources(self, *, initial: bool) -> dict[str, str | None]:
+        results = await asyncio.gather(
+            *(self._refresh_source(source, initial) for source in self._sources),
+            return_exceptions=True,
+        )
+        hashes = {}
+        for source, result in zip(self._sources, results):
+            if isinstance(result, BaseException):
+                logger.error("{} 刷新异常: {}", source.label, result)
+                result = None
+            hashes[source.label] = result
+        return hashes
 
-            geoip_changed = changes["geoip"]
-            geoip_baseline_changed = changes["geoip_baseline"]
-            cn_ipv4_changed = changes["cn_ipv4"]
-            geosite_changed = changes["geosite"]
-            
-            # 加载 GeoSite 数据到内存
-            await self._load_geosite_data(force=True)
-            if (
-                geosite_changed
-                or geoip_changed
-                or geoip_baseline_changed
-                or cn_ipv4_changed
-            ):
-                trim_memory("初始化后内存修剪")
-            
-        except Exception as e:
-            logger.error(f"初始数据下载失败: {e}")
-            raise
-    
-    async def _download_geoip(self):
-        """下载 GeoIP 数据"""
-        try:
-            return await self._download_with_fallback(
-                self.config.GEOIP_URLS,
-                self.geoip_file,
-                "geoip",
-                self.geoip_meta
-            )
-        except Exception as e:
-            logger.error(f"GeoIP 数据下载失败: {e}")
-            raise
+    async def _download_initial_data(self):
+        hashes = await self._refresh_sources(initial=True)
+        missing = [
+            name
+            for name, digest in hashes.items()
+            if not digest and name != "geoip_baseline"
+        ]
+        if missing:
+            raise RuntimeError("初始数据不可用: " + ", ".join(missing))
+        self.baseline_available = bool(hashes["geoip_baseline"])
+        if not self.baseline_available:
+            logger.warning("GeoIP 严格基线不可用，暂停 NS 严格判定")
+        await self._load_geosite_data()
+        self._loaded_hashes = hashes
+        trim_memory("初始化后内存修剪")
 
-    async def _download_cn_ipv4(self):
-        """下载中国 IPv4 CIDR 数据"""
-        try:
-            return await self._download_with_fallback(
-                self.config.CN_IPV4_URLS,
-                self.cn_ipv4_file,
-                "cn_ipv4",
-                self.cn_ipv4_meta
-            )
-        except Exception as e:
-            logger.error(f"中国 IPv4 CIDR 数据下载失败: {e}")
-            raise
-    
-    async def _download_geosite(self):
-        """下载 GeoSite 数据"""
-        try:
-            return await self._download_with_fallback(
-                [self.config.GEOSITE_URL],
-                self.geosite_file,
-                "geosite",
-                self.geosite_meta
-            )
-        except Exception as e:
-            logger.error(f"GeoSite 数据下载失败: {e}")
-            raise
-    
-    async def _load_geosite_data(self, force: bool = False):
-        """加载 GeoSite 数据到内存"""
-        try:
-            if not self.geosite_file.exists():
-                logger.warning("GeoSite 文件不存在，跳过加载")
-                return
-
-            try:
-                stat = self.geosite_file.stat()
-                stamp = (int(stat.st_mtime_ns), int(stat.st_size))
-            except Exception:
-                stamp = None
-
-            if not force and stamp and self._geosite_stamp == stamp:
-                logger.info("GeoSite 文件未变化，跳过加载")
-                return
-            
-            logger.info("加载 GeoSite 数据到内存...")
-            exact, suffixes, keywords, regex_patterns, include_count = await asyncio.to_thread(
-                self._parse_geosite_file
-            )
-            
-            with self._data_lock:
-                self.geosite_exact_domains = exact
-                self.geosite_suffixes = suffixes
-                self.geosite_keywords = keywords
-                self.geosite_regex_patterns = regex_patterns
-                if stamp:
-                    self._geosite_stamp = stamp
-                self._geosite_cache.clear()
-            
-            logger.info(
-                "GeoSite 数据加载完成，域名: {}, 关键字: {}, 正则: {}, include: {}",
-                len(exact) + len(suffixes),
-                len(keywords),
-                len(regex_patterns),
-                include_count
-            )
-            if include_count:
-                logger.warning("检测到 GeoSite include 规则，当前未展开解析")
-            
-        except Exception as e:
-            logger.error(f"GeoSite 数据加载失败: {e}")
-            raise
-
-    async def _download_geoip_baseline(self):
-        """下载用于 NS 严格判定的官方 GeoLite2 国家基线。"""
-        try:
-            return await self._download_with_fallback(
-                self.config.GEOIP_BASELINE_URLS,
-                self.geoip_baseline_file,
-                "geoip_baseline",
-                self.geoip_baseline_meta,
-            )
-        except Exception as e:
-            logger.error(f"GeoIP 严格基线数据下载失败: {e}")
-            raise
+    async def _load_geosite_data(self):
+        # 读取失败时保留旧快照。赋值和清空缓存均在同一事件循环内完成。
+        (
+            exact,
+            suffixes,
+            keywords,
+            regex_patterns,
+            include_count,
+        ) = await asyncio.to_thread(self._parse_geosite_file)
+        self.geosite_exact_domains = exact
+        self.geosite_suffixes = suffixes
+        self.geosite_keywords = keywords
+        self.geosite_regex_patterns = regex_patterns
+        self._geosite_cache.clear()
+        self._geosite_ready = True
+        logger.info(
+            "GeoSite 数据加载完成，域名: {}, 关键字: {}, 正则: {}, include: {}",
+            len(exact) + len(suffixes),
+            len(keywords),
+            len(regex_patterns),
+            include_count,
+        )
+        if include_count:
+            logger.warning("检测到 GeoSite include 规则，当前未展开解析")
 
     def _parse_geosite_file(
         self,
-    ) -> tuple[Set[str], Set[str], List[str], List[Pattern[str]], int]:
+    ) -> tuple[set[str], set[str], list[str], list[Pattern[str]], int]:
         """Parse the potentially large GeoSite file outside the event loop."""
-        exact: Set[str] = set()
-        suffixes: Set[str] = set()
-        keywords: List[str] = []
-        regex_patterns: List[Pattern[str]] = []
+        exact: set[str] = set()
+        suffixes: set[str] = set()
+        keywords: list[str] = []
+        regex_patterns: list[Pattern[str]] = []
         include_count = 0
 
         with self.geosite_file.open("r", encoding="utf-8") as handle:
-            for line_num, raw_line in enumerate(handle, 1):
+            for raw_line in handle:
                 line = raw_line.strip()
-                if line and not line.startswith("#"):
-                    domain = ""
-                    if line.startswith("full:"):
-                        hostname = line[5:].strip().lower()
-                        if hostname:
-                            exact.add(hostname)
-                    elif line.startswith("domain:"):
-                        domain = line[7:].strip()
-                    elif line.startswith("keyword:"):
-                        keyword = line[8:].strip()
-                        if keyword:
-                            keywords.append(keyword.lower())
-                    elif line.startswith("regexp:"):
-                        pattern = line[7:].strip()
-                        if pattern:
-                            try:
-                                regex_patterns.append(
-                                    re.compile(pattern, re.IGNORECASE)
-                                )
-                            except re.error as error:
-                                logger.warning(
-                                    "无效的 GeoSite 正则（正文不写入日志）: {}",
-                                    type(error).__name__,
-                                )
-                    elif line.startswith("include:") or line.startswith("geosite:"):
-                        include_item = line.split(":", 1)[1].strip()
-                        if include_item:
-                            include_count += 1
-                    else:
-                        domain = line
-
-                    if domain:
-                        suffixes.add(domain.lower())
-
-                if line_num % 10000 == 0:
-                    logger.info("已处理 {} 行 GeoSite 数据", line_num)
+                if not line or line.startswith("#"):
+                    continue
+                prefix, separator, value = line.partition(":")
+                if not separator:
+                    suffixes.add(line.lower())
+                    continue
+                value = value.strip()
+                if prefix == "full":
+                    exact.add(value.lower())
+                elif prefix == "domain":
+                    suffixes.add(value.lower())
+                elif prefix == "keyword":
+                    keywords.append(value.lower())
+                elif prefix == "regexp":
+                    regex_patterns.append(re.compile(value, re.IGNORECASE))
+                elif prefix in {"include", "geosite"}:
+                    include_count += 1
 
         return exact, suffixes, keywords, regex_patterns, include_count
-    
+
     async def is_domain_in_geosite(self, domain: str) -> bool:
-        """检查域名是否在 GeoSite 中"""
-        try:
-            domain = domain.lower().strip()
-            if not domain:
-                return False
-
-            cached = self._geosite_cache.get(domain)
-            if cached is not None:
-                METRICS.inc("geosite.cache.hit")
-                return cached
-            METRICS.inc("geosite.cache.miss")
-
-            with self._data_lock:
-                exact = self.geosite_exact_domains
-                suffixes = self.geosite_suffixes
-                keywords = self.geosite_keywords
-                regex_patterns = self.geosite_regex_patterns
-            
-            # 1. 直接检查完整域名
-            if domain in exact or domain in suffixes:
-                self._geosite_cache.set(domain, True)
-                return True
-            
-            # 2. 检查是否为 GeoSite 中域名的子域名
-            # 例如：查询 sub.example.com，检查 example.com 是否在 GeoSite 中
-            parts = domain.split('.')
-            for i in range(1, len(parts)):
-                parent_domain = '.'.join(parts[i:])
-                if parent_domain in suffixes:
-                    self._geosite_cache.set(domain, True)
-                    return True
-
-            for keyword in keywords:
-                if keyword and keyword in domain:
-                    self._geosite_cache.set(domain, True)
-                    return True
-
-            for pattern in regex_patterns:
-                if pattern.search(domain):
-                    self._geosite_cache.set(domain, True)
-                    return True
-            
-            # 注意：不做反向检查，因为 GeoSite 通常只包含具体域名，不需要检查子域名覆盖父域名的情况
-            
-            self._geosite_cache.set(domain, False)
+        """仅在快照可用且查询成功时返回布尔值，异常不能视为未命中。"""
+        if not self._geosite_ready:
+            raise RuntimeError("GeoSite 尚未加载")
+        domain = domain.lower().strip()
+        if not domain:
             return False
-            
-        except Exception as e:
-            logger.error(f"检查 GeoSite 域名失败: {e}")
-            return False
-    
-    def _is_file_outdated(self, file_path: Path, max_age_seconds: int) -> bool:
-        """检查文件是否过期"""
-        if not file_path.exists():
+        cached = self._geosite_cache.get(domain)
+        if cached is not None:
+            METRICS.inc("geosite.cache.hit")
+            return cached
+        METRICS.inc("geosite.cache.miss")
+        matched = self._matches_geosite(domain)
+        self._geosite_cache.set(domain, matched)
+        return matched
+
+    def _matches_geosite(self, domain: str) -> bool:
+        if domain in self.geosite_exact_domains:
             return True
-        
-        file_time = datetime.fromtimestamp(file_path.stat().st_mtime)
-        return datetime.now() - file_time > timedelta(seconds=max_age_seconds)
-    
+        suffix = domain
+        while suffix:
+            if suffix in self.geosite_suffixes:
+                return True
+            suffix = suffix.partition(".")[2]
+        return any(keyword in domain for keyword in self.geosite_keywords) or any(
+            pattern.search(domain) for pattern in self.geosite_regex_patterns
+        )
+
     def _start_scheduled_updates(self):
         """启动定时更新任务"""
         if self._scheduler_task and not self._scheduler_task.done():
@@ -505,126 +358,139 @@ class DataManager:
             except asyncio.CancelledError:
                 logger.info("定时更新任务已停止")
                 raise
-            except Exception as e:
-                logger.error(f"定时更新循环异常: {e}")
-                await asyncio.sleep(1)
+            except (OSError, RuntimeError, ValueError, aiohttp.ClientError) as error:
+                logger.error("定时更新失败，下轮重试: {}", type(error).__name__)
 
     async def _update_data_guarded(self):
-        """带并发保护的数据更新"""
-        if not self._update_lock.acquire(blocking=False):
+        if self._update_lock.locked():
             logger.info("已有更新任务在执行，跳过本次更新")
             return
-        try:
+        async with self._update_lock:
             await self._update_data()
-        finally:
-            self._update_lock.release()
-    
+
     async def _update_data(self):
-        """更新数据"""
-        try:
-            logger.info("开始定时更新数据...")
-            
-            # 数据源彼此独立；单个源失败不应阻止其他数据更新。
-            results = await asyncio.gather(
-                self._download_geoip(),
-                self._download_geoip_baseline(),
-                self._download_cn_ipv4(),
-                self._download_geosite(),
-                return_exceptions=True,
-            )
-            changes = {
-                "geoip": False,
-                "geoip_baseline": False,
-                "cn_ipv4": False,
-                "geosite": False,
-            }
-            for label, result in zip(changes, results):
-                if isinstance(result, BaseException):
-                    logger.warning("{} 定时更新失败，保留现有数据: {}", label, result)
-                else:
-                    changes[label] = bool(result)
-
-            geoip_changed = changes["geoip"]
-            geoip_baseline_changed = changes["geoip_baseline"]
-            cn_ipv4_changed = changes["cn_ipv4"]
-            geosite_changed = changes["geosite"]
-            
-            # 重新加载 GeoSite 数据（仅文件变化时）
-            if geosite_changed:
+        hashes = await self._refresh_sources(initial=False)
+        # 比较的是已加载的数据与本轮校验通过的数据。即便上游一直返回
+        # 304，之前落盘成功但热重载失败的数据也会再次尝试加载。
+        changes = {
+            name: digest != self._loaded_hashes.get(name)
+            for name, digest in hashes.items()
+        }
+        if not hashes["geosite"]:
+            changes["geosite"] = False
+        elif changes["geosite"]:
+            try:
                 await self._load_geosite_data()
-                trim_memory("geosite 更新后内存修剪")
-            elif geoip_changed or geoip_baseline_changed or cn_ipv4_changed:
-                trim_memory("数据更新后内存修剪")
+                self._loaded_hashes["geosite"] = hashes["geosite"]
+            except (
+                OSError,
+                ValueError,
+                re.error,
+                OverflowError,
+                RuntimeError,
+            ) as error:
+                logger.error("GeoSite 热重载失败，保留旧快照并在下轮重试: {}", error)
+                changes["geosite"] = False
 
-            await self._notify_updates(changes)
-            
-            logger.info("定时更新完成")
-            
-        except Exception as e:
-            logger.error(f"定时更新失败: {e}") 
-    
-    def _load_meta(self, meta_path: Path) -> Dict[str, Any]:
+        # 数据库和 CIDR 作为一组切换，避免打开未通过校验的旧文件。
+        # A mirror outage must not demote an already validated live baseline.
+        missing_baseline = (
+            self._loaded_hashes.get("geoip_baseline") and not hashes["geoip_baseline"]
+        )
+        if not hashes["geoip"] or not hashes["cn_ipv4"] or missing_baseline:
+            changes["geoip"] = changes["geoip_baseline"] = changes["cn_ipv4"] = False
+        if not any(changes.values()):
+            return
+        previous_baseline = self.baseline_available
+        if changes["geoip"] or changes["geoip_baseline"] or changes["cn_ipv4"]:
+            self.baseline_available = bool(hashes["geoip_baseline"])
+        if await self._notify_updates(changes):
+            for name, changed in changes.items():
+                if changed:
+                    self._loaded_hashes[name] = hashes[name]
+        else:
+            self.baseline_available = previous_baseline
+        trim_memory("数据更新后内存修剪")
+
+    def _load_meta(self, meta_path: Path) -> dict[str, Any]:
         if not meta_path.exists():
             return {}
         try:
             with meta_path.open("r", encoding="utf-8") as handle:
-                return json.load(handle)
-        except Exception:
+                meta = json.load(handle)
+                return meta if isinstance(meta, dict) else {}
+        except (ValueError, OSError):
             return {}
 
-    def _save_meta(self, meta_path: Path, meta: Dict[str, Any]) -> None:
+    def _save_meta(self, meta_path: Path, meta: dict[str, Any]) -> None:
+        tmp_path = meta_path.with_suffix(meta_path.suffix + ".tmp")
         try:
             meta_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = meta_path.with_suffix(meta_path.suffix + ".tmp")
             with tmp_path.open("w", encoding="utf-8") as handle:
                 json.dump(meta, handle, ensure_ascii=False, indent=2)
             tmp_path.replace(meta_path)
-        except Exception as e:
-            logger.debug(f"保存 meta 失败: {e}")
+        except OSError as error:
+            logger.warning("保存 meta 失败: {}", error)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                logger.debug("清理临时 meta 失败: {}", cleanup_error)
 
     @staticmethod
     def _sha256_file(path: Path) -> str:
-        digest = hashlib.sha256()
         with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
+            return hashlib.file_digest(handle, "sha256").hexdigest()
 
-    def _inspect_existing_data(
-        self,
-        path: Path,
-        label: str,
-        meta_path: Path,
-    ) -> tuple[bool, Optional[str], Optional[int]]:
-        """验证现有数据的格式及持久化 hash，供启动和条件请求复用。"""
-        if not path.exists():
-            return False, None, None
+    @staticmethod
+    def _validation(label: str, metric: int) -> dict:
+        return {"version": VALIDATION_CACHE_VERSION, "label": label, "metric": metric}
+
+    def _inspect_existing_data(self, source: _Source) -> _LocalData | None:
+        """始终核对完整文件 hash，仅对相同内容和校验版本复用语义校验结果。"""
+        path = source.path
         try:
+            stat = path.stat()
             digest = self._sha256_file(path)
-            meta = self._load_meta(meta_path)
-            expected_hash = meta.get("sha256")
-            if expected_hash and digest != expected_hash:
+            meta = self._load_meta(source.meta_path)
+            expected = meta.get("sha256")
+            if expected and digest != expected:
                 raise ValueError("文件 hash 与 meta 不一致")
             validation = meta.get("validation", {})
             if (
-                expected_hash == digest
-                and meta.get("size") == path.stat().st_size
+                expected == digest
+                and meta.get("size") == stat.st_size
                 and isinstance(validation, dict)
                 and validation.get("version") == VALIDATION_CACHE_VERSION
-                and validation.get("label") == label
+                and validation.get("label") == source.label
                 and type(validation.get("metric")) is int
                 and validation["metric"] > 0
             ):
-                return True, digest, validation["metric"]
-            metric = self._validate_download(path, label)
-            if type(metric) is int and metric > 0:
-                meta.update({"sha256": digest, "size": path.stat().st_size,
-                             "validation": {"version": VALIDATION_CACHE_VERSION, "label": label, "metric": metric}})
-                self._save_meta(meta_path, meta)
-            return True, digest, metric
-        except Exception as e:
-            logger.warning("{} 现有数据校验失败，将尝试重新下载: {}", label, e)
-            return False, None, None
+                metric = validation["metric"]
+            else:
+                metric = self._validate_download(path, source.label)
+                meta.update(
+                    sha256=digest,
+                    size=stat.st_size,
+                    validation=self._validation(source.label, metric),
+                )
+                self._save_meta(source.meta_path, meta)
+            local = _LocalData(digest, metric, meta, stat)
+            if local.unchanged(path):
+                return local
+        except FileNotFoundError:
+            return None
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            re.error,
+            OverflowError,
+            RuntimeError,
+        ) as error:
+            logger.warning(
+                "{} 现有数据校验失败，将尝试重新下载: {}", source.label, error
+            )
+        return None
 
     @staticmethod
     def _validate_download(path: Path, label: str) -> int:
@@ -642,12 +508,19 @@ class DataManager:
                 if "Country" not in reader.metadata().database_type:
                     raise ValueError("GeoIP 数据库类型不是 Country")
                 for network, record in reader:
-                    country = (
-                        record.get("country")
-                        or record.get("registered_country")
-                        or {}
-                    ).get("iso_code")
-                    if network.version == 4 and isinstance(country, str) and re.fullmatch(r"[A-Z]{2}", country):
+                    if not isinstance(record, dict):
+                        raise TypeError("GeoIP 记录格式无效")
+                    location = (
+                        record.get("country") or record.get("registered_country") or {}
+                    )
+                    if not isinstance(location, dict):
+                        raise TypeError("GeoIP 国家信息格式无效")
+                    country = location.get("iso_code")
+                    if (
+                        network.version == 4
+                        and isinstance(country, str)
+                        and _COUNTRY_CODE.fullmatch(country)
+                    ):
                         coverage += network.num_addresses
             if coverage == 0:
                 raise ValueError("GeoIP 数据库没有有效的 IPv4 国家记录")
@@ -660,9 +533,7 @@ class DataManager:
                     line = line.strip()
                     if not line or line.startswith("#"):
                         continue
-                    network = ipaddress.ip_network(line, strict=False)
-                    if not isinstance(network, ipaddress.IPv4Network):
-                        raise ValueError("中国 IPv4 CIDR 数据包含非 IPv4 条目")
+                    ipaddress.IPv4Network(line, strict=False)
                     valid += 1
             if valid < 100:
                 raise ValueError("中国 IPv4 CIDR 数据有效条目不足")
@@ -691,7 +562,7 @@ class DataManager:
                         if not value:
                             raise ValueError(f"GeoSite {prefix} 规则内容为空")
                         if prefix == "regexp":
-                            re.compile(value)
+                            re.compile(value, re.IGNORECASE)
                         elif prefix in {"full", "domain"}:
                             DataManager._validate_geosite_domain(value)
                     else:
@@ -706,172 +577,145 @@ class DataManager:
     @staticmethod
     def _validate_geosite_domain(value: str) -> None:
         """做宽松格式校验，拒绝 HTML/JSON 等明显错误响应。"""
-        if (
-            not value
-            or any(character.isspace() for character in value)
-            or any(character in value for character in '<>{}[]"\'\\/')
-            or ":" in value
-        ):
+        if not value or _INVALID_GEOSITE_DOMAIN.search(value):
             raise ValueError("GeoSite 数据包含非域名格式条目")
 
     @staticmethod
     def _validate_conservative_shrink(
         label: str,
         new_metric: int,
-        old_metric: Optional[int],
+        old_metric: int | None,
     ) -> None:
         """已有有效基线时，拒绝一次缩减超过一半的可疑上游数据。"""
         if old_metric and new_metric * 2 < old_metric:
-            raise ValueError(
-                f"{label} 数据规模异常缩减: {old_metric} -> {new_metric}"
-            )
+            raise ValueError(f"{label} 数据规模异常缩减: {old_metric} -> {new_metric}")
 
     async def _download_with_fallback(
-        self,
-        urls: List[str],
-        dest_path: Path,
-        label: str,
-        meta_path: Path
-    ) -> bool:
-        """按顺序尝试多个 URL 下载数据，支持条件更新和变更检测"""
-        last_error = None
+        self, source: _Source, local: _LocalData | None
+    ) -> str:
+        """按顺序尝试镜像。ETag 和 Last-Modified 仅对原 URL 生效。"""
         session = await self._get_session()
-        current_meta = self._load_meta(meta_path)
-        existing_valid, existing_hash, existing_metric = await asyncio.to_thread(
-            self._inspect_existing_data,
-            dest_path,
-            label,
-            meta_path,
-        )
-        max_bytes = MAX_DOWNLOAD_BYTES[label]
-
-        for url in urls:
+        started = time.perf_counter()
+        metric = f"data.download.{source.label}"
+        last_error = None
+        for url in source.urls:
+            headers = {}
+            if local and local.meta.get("source") == url:
+                for key, header in (
+                    ("etag", "If-None-Match"),
+                    ("last_modified", "If-Modified-Since"),
+                ):
+                    value = local.meta.get(key)
+                    if isinstance(value, str) and value:
+                        headers[header] = value
             try:
-                # ETag/Last-Modified 只属于生成它们的 URL，不能跨镜像复用。
-                headers = {}
-                if existing_valid and current_meta.get("source") == url:
-                    if current_meta.get("etag"):
-                        headers["If-None-Match"] = current_meta["etag"]
-                    if current_meta.get("last_modified"):
-                        headers["If-Modified-Since"] = current_meta["last_modified"]
-
                 while True:
-                    start_ts = time.perf_counter()
                     async with session.get(url, headers=headers) as response:
                         if response.status == 304:
-                            valid_now, hash_now, metric_now = await asyncio.to_thread(
-                                self._inspect_existing_data,
-                                dest_path,
-                                label,
-                                meta_path,
-                            )
-                            if valid_now:
-                                logger.info(
-                                    "{} 数据检查成功，内容无变化（HTTP 304），继续使用本地数据: {}",
-                                    label,
-                                    url,
-                                )
-                                METRICS.record_request(
-                                    f"data.download.{label}",
-                                    (time.perf_counter() - start_ts) * 1000,
-                                    success=True
-                                )
-                                return False
-                            if headers:
-                                logger.warning(
-                                    "{} 收到 304 但本地数据已损坏，改为无条件重新下载",
-                                    label,
-                                )
+                            if not headers or not local:
+                                raise ValueError("无条件请求收到了 304")
+                            if not local.unchanged(source.path):
                                 headers = {}
-                                existing_valid = False
-                                existing_hash = hash_now
-                                existing_metric = metric_now
                                 continue
-                            last_error = "服务器在无条件请求中返回 304"
-                            break
-                        if response.status != 200:
-                            last_error = f"下载失败，状态码: {response.status}"
-                            logger.warning("{} 数据下载失败: {} (状态码: {})", label, url, response.status)
-                            break
-
-                        content_length = response.headers.get("Content-Length")
-                        if content_length:
-                            try:
-                                declared_size = int(content_length)
-                            except ValueError as error:
-                                raise ValueError("下载响应的 Content-Length 无效") from error
-                            if declared_size < 0 or declared_size > max_bytes:
-                                raise ValueError(
-                                    f"{label} 下载响应超过 {max_bytes} 字节上限"
-                                )
-
-                        tmp_path = dest_path.with_suffix(dest_path.suffix + ".tmp")
-                        digest = hashlib.sha256()
-                        size = 0
-                        with tmp_path.open("wb") as handle:
-                            async for chunk in response.content.iter_chunked(64 * 1024):
-                                handle.write(chunk)
-                                digest.update(chunk)
-                                size += len(chunk)
-                                if size > max_bytes:
-                                    raise ValueError(
-                                        f"{label} 下载响应超过 {max_bytes} 字节上限"
-                                    )
-
-                        new_hash = digest.hexdigest()
-                        if existing_valid and new_hash == existing_hash:
-                            new_metric = existing_metric
-                        else:
-                            new_metric = await asyncio.to_thread(
-                                self._validate_download, tmp_path, label
+                            self._save_meta(
+                                source.meta_path,
+                                {**local.meta, "updated_at": self._now()},
                             )
-                        if existing_valid:
-                            self._validate_conservative_shrink(
-                                label,
-                                new_metric,
-                                existing_metric,
+                            digest = local.digest
+                        elif response.status == 200:
+                            digest = await self._install_response(
+                                source, local, url, response
                             )
-
-                        changed = not existing_valid or existing_hash != new_hash
-                        if changed:
-                            tmp_path.replace(dest_path)
                         else:
-                            tmp_path.unlink(missing_ok=True)
-
-                        meta = {
-                            "etag": response.headers.get("ETag"),
-                            "last_modified": response.headers.get("Last-Modified"),
-                            "sha256": new_hash,
-                            "size": size,
-                            "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                            "source": url
-                        }
-                        if type(new_metric) is int and new_metric > 0:
-                            meta["validation"] = {"version": VALIDATION_CACHE_VERSION, "label": label, "metric": new_metric}
-                        self._save_meta(meta_path, meta)
-
-                        if changed:
-                            logger.info("{} 数据下载完成: {}", label, url)
-                        else:
-                            logger.info("{} 数据未变化（hash 相同）: {}", label, url)
-                        METRICS.record_request(
-                            f"data.download.{label}",
-                            (time.perf_counter() - start_ts) * 1000,
-                            success=True
-                        )
-                        return changed
-            except Exception as e:
-                try:
-                    tmp_path = dest_path.with_suffix(dest_path.suffix + ".tmp")
-                    tmp_path.unlink(missing_ok=True)
-                except OSError as cleanup_error:
-                    logger.debug("清理临时下载文件失败 {}: {}", tmp_path, cleanup_error)
-                last_error = str(e)
-                logger.warning("{} 数据下载失败: {} ({})", label, url, e)
-
+                            raise ValueError(f"HTTP {response.status}")
+                    METRICS.record_request(
+                        metric, (time.perf_counter() - started) * 1000
+                    )
+                    return digest
+            except (
+                aiohttp.ClientError,
+                OSError,
+                ValueError,
+                TypeError,
+                re.error,
+                OverflowError,
+                RuntimeError,
+            ) as error:
+                last_error = error
+                logger.warning("{} 数据下载失败: {} ({})", source.label, url, error)
         METRICS.record_request(
-            f"data.download.{label}",
-            0.0,
-            success=False
+            metric, (time.perf_counter() - started) * 1000, success=False
         )
-        raise Exception(f"{label} 数据下载失败: {last_error or '所有地址不可用'}")
+        raise RuntimeError(f"{source.label} 下载失败: {last_error or '所有地址不可用'}")
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+    async def _install_response(
+        self,
+        source: _Source,
+        local: _LocalData | None,
+        url: str,
+        response: aiohttp.ClientResponse,
+    ) -> str:
+        limit = MAX_DOWNLOAD_BYTES[source.label]
+        declared = response.headers.get("Content-Length")
+        if declared is not None and not 0 <= int(declared) <= limit:
+            raise ValueError(f"{source.label} 响应超过 {limit} 字节上限")
+
+        tmp = source.path.with_suffix(source.path.suffix + ".tmp")
+        try:
+            digest = hashlib.sha256()
+            size = 0
+            with tmp.open("wb") as handle:
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        raise ValueError(f"{source.label} 响应超过 {limit} 字节上限")
+                    handle.write(chunk)
+                    digest.update(chunk)
+
+            new_hash = digest.hexdigest()
+            if local and new_hash == local.digest:
+                metric = local.metric
+            else:
+                # 取消网络任务不会停止运行中的线程，等校验释放文件后再清理。
+                validation = asyncio.create_task(
+                    asyncio.to_thread(self._validate_download, tmp, source.label)
+                )
+                try:
+                    metric = await asyncio.shield(validation)
+                except asyncio.CancelledError:
+                    await asyncio.gather(validation, return_exceptions=True)
+                    raise
+                if local:
+                    self._validate_conservative_shrink(
+                        source.label, metric, local.metric
+                    )
+            if (
+                not local
+                or new_hash != local.digest
+                or not local.unchanged(source.path)
+            ):
+                tmp.replace(source.path)
+                logger.info("{} 数据下载完成", source.label)
+
+            self._save_meta(
+                source.meta_path,
+                {
+                    "etag": response.headers.get("ETag"),
+                    "last_modified": response.headers.get("Last-Modified"),
+                    "sha256": new_hash,
+                    "size": size,
+                    "updated_at": self._now(),
+                    "source": url,
+                    "validation": self._validation(source.label, metric),
+                },
+            )
+            return new_hash
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as error:
+                logger.debug("清理临时下载文件失败 {}: {}", tmp, error)

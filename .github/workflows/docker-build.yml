@@ -18,37 +18,23 @@ permissions:
   contents: read
 
 jobs:
-  build-and-push:
-    runs-on: ubuntu-latest
-    permissions:
+  build-amd64:
+    runs-on: ubuntu-24.04
+    env:
+      ARCH: amd64
+    permissions: &registry-permissions
       contents: read
       packages: write
-    steps:
-      - name: Checkout repository
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      version: ${{ steps.meta.outputs.version }}
+    steps: &build-steps
+      - &checkout
+        name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Verify publish source
+      - &verify-source
+        name: Verify publish source
         shell: bash
         env:
           EXPECTED_SHA: ${{ github.sha }}
@@ -83,6 +69,24 @@ jobs:
               ;;
           esac
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - &login-hub
+        name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - &login-ghcr
+        name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Extract image metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
@@ -102,16 +106,52 @@ jobs:
             org.opencontainers.image.licenses=AGPL-3.0-only
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Build and publish multi-arch image
+      # Push only by digest. Neither platform may update a public tag on its own.
+      - name: Build and push platform image by digest
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ env.ARCH }}
+          tags: |
+            ${{ env.DOCKERHUB_IMAGE }}
+            ${{ env.GHCR_IMAGE }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=rule-bot-${{ env.ARCH }}
+          cache-to: type=gha,scope=rule-bot-${{ env.ARCH }},mode=max,ignore-error=true
+
+  build-arm64:
+    runs-on: ubuntu-24.04-arm
+    env:
+      ARCH: arm64
+    permissions: *registry-permissions
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps: *build-steps
+
+  publish:
+    needs: [build-amd64, build-arm64]
+    runs-on: ubuntu-24.04
+    permissions: *registry-permissions
+    steps:
+      - *checkout
+      - *login-hub
+      - *login-ghcr
+      - *verify-source
+      - name: Publish both multi-arch indexes
+        shell: bash
+        env:
+          AMD64_DIGEST: ${{ needs.build-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.build-arm64.outputs.digest }}
+          VERSION: ${{ needs.build-amd64.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "$DOCKERHUB_IMAGE:$VERSION" \
+            "$DOCKERHUB_IMAGE@$AMD64_DIGEST" "$DOCKERHUB_IMAGE@$ARM64_DIGEST"
+          docker buildx imagetools create --tag "$GHCR_IMAGE:$VERSION" \
+            --metadata-file "$RUNNER_TEMP/ghcr-index.json" \
+            "$GHCR_IMAGE@$AMD64_DIGEST" "$GHCR_IMAGE@$ARM64_DIGEST"
 
       - name: Remove obsolete Docker Hub tags
         shell: bash
@@ -164,6 +204,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AMD64_DIGEST: ${{ needs.build-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.build-arm64.outputs.digest }}
         run: |
           set -euo pipefail
           package="rule-bot"
@@ -173,13 +215,17 @@ jobs:
           protected="$(mktemp)"
           jq -r '.[] | select((.metadata.container.tags // []) | length > 0) | .name' \
             <<<"$versions" >"$tagged_roots"
+          # The package API may still show the previous tags immediately after publishing.
+          jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/ghcr-index.json" >>"$tagged_roots"
+          sort -u -o "$tagged_roots" "$tagged_roots"
           cp "$tagged_roots" "$protected"
+          # Keep this run's input indexes available for retries of the publish job.
+          printf '%s\n' "$AMD64_DIGEST" "$ARM64_DIGEST" >>"$protected"
 
           while IFS= read -r root_digest; do
             [[ -n "$root_digest" ]] || continue
-            docker buildx imagetools inspect "${GHCR_IMAGE}@${root_digest}" \
-              --format '{{json .Manifest}}' \
-              | jq -r '.manifests[]?.digest' >>"$protected"
+            docker buildx imagetools inspect --raw "${GHCR_IMAGE}@${root_digest}" \
+              | jq -er '.manifests[].digest' >>"$protected"
           done <"$tagged_roots"
           sort -u -o "$protected" "$protected"
 
@@ -191,6 +237,9 @@ jobs:
             | select(($protected_digests | index($digest)) == null)
             | .id
           ' <<<"$versions")
+          if (( ${#obsolete_ids[@]} == 0 )); then
+            exit 0
+          fi
           for version_id in "${obsolete_ids[@]}"; do
             gh api --method DELETE \
               "/users/${GITHUB_REPOSITORY_OWNER}/packages/container/${package}/versions/${version_id}"

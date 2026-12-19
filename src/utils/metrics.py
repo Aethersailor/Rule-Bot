@@ -10,12 +10,11 @@ import os
 import threading
 import time
 from bisect import bisect_left
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, Optional
 
 from loguru import logger
-
 
 DEFAULT_LATENCY_BUCKETS_MS = (5, 10, 25, 50, 100, 250, 500, 1000, 2000, 5000)
 
@@ -71,8 +70,8 @@ class MetricsStore:
     def __init__(self, enabled: bool):
         self.enabled = enabled
         self._lock = threading.Lock()
-        self._counters: Dict[str, int] = {}
-        self._histograms: Dict[str, Histogram] = {}
+        self._counters: dict[str, int] = {}
+        self._histograms: dict[str, Histogram] = {}
         self._start_time = time.monotonic()
 
     def inc(self, name: str, value: int = 1) -> None:
@@ -91,7 +90,9 @@ class MetricsStore:
                 self._histograms[name] = hist
             hist.observe(value_ms)
 
-    def record_request(self, name: str, duration_ms: float, success: bool = True) -> None:
+    def record_request(
+        self, name: str, duration_ms: float, success: bool = True
+    ) -> None:
         if not self.enabled:
             return
         status = "ok" if success else "fail"
@@ -99,7 +100,7 @@ class MetricsStore:
         self.inc(f"{name}.{status}")
         self.observe(f"{name}.latency_ms", duration_ms)
 
-    def snapshot(self, reset: bool = False) -> Dict[str, object]:
+    def snapshot(self, reset: bool = False) -> dict[str, object]:
         if not self.enabled:
             return {}
         with self._lock:
@@ -118,7 +119,7 @@ class MetricsStore:
         }
 
 
-def _atomic_write_json(path: Path, data: Dict[str, object]) -> None:
+def _atomic_write_json(path: Path, data: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     with tmp_path.open("w", encoding="utf-8") as handle:
@@ -127,14 +128,16 @@ def _atomic_write_json(path: Path, data: Dict[str, object]) -> None:
 
 
 class MetricsExporter:
-    def __init__(self, metrics: MetricsStore, path: Path, interval: int, reset: bool = False):
+    def __init__(
+        self, metrics: MetricsStore, path: Path, interval: int, reset: bool = False
+    ):
         self.metrics = metrics
         self.path = path
         self.interval = max(1, int(interval))
         self.reset = reset
-        self._task: Optional[asyncio.Task] = None
+        self._task: asyncio.Task | None = None
 
-    def start(self) -> Optional[asyncio.Task]:
+    def start(self) -> asyncio.Task | None:
         if not self.metrics.enabled:
             return None
         if self._task and not self._task.done():
@@ -161,12 +164,14 @@ class MetricsExporter:
             snapshot["asyncio_task_count"] = len(asyncio.all_tasks())
             try:
                 _atomic_write_json(self.path, snapshot)
-            except Exception as e:
-                logger.debug(f"写入 metrics 失败: {e}")
+            except (OSError, ValueError) as exc:
+                logger.debug("写入 metrics 失败: {}", type(exc).__name__)
 
 
 METRICS_ENABLED = _env_bool("METRICS_ENABLED", False)
-METRICS_EXPORT_PATH = Path(os.getenv("METRICS_EXPORT_PATH", "/tmp/rule-bot-metrics.json"))
+METRICS_EXPORT_PATH = Path(
+    os.getenv("METRICS_EXPORT_PATH", "/tmp/rule-bot-metrics.json")
+)
 METRICS_EXPORT_INTERVAL = _env_int("METRICS_EXPORT_INTERVAL", 30)
 METRICS_RESET_ON_EXPORT = _env_bool("METRICS_RESET_ON_EXPORT", False)
 

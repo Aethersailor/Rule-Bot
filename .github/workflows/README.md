@@ -2,7 +2,11 @@
 
 项目使用 `master` 分支，并将同一份 amd64/arm64 镜像发布到 Docker Hub 的 `aethersailor/rule-bot` 和 GitHub Container Registry 的 `ghcr.io/aethersailor/rule-bot`。
 
-`Build and Push Docker Image` 在 `master` 更新、推送 `vMAJOR.MINOR.PATCH` 标签或手动触发时构建并发布镜像。`master` 发布 `latest`，版本标签发布去掉 `v` 前缀的版本号，例如 `v0.2.0` 对应 `0.2.0`。发布前确认分支或标签仍指向本次提交，避免旧任务覆盖新镜像；发布后清理 Docker Hub 的非标准标签和 GHCR 中未被有效镜像引用的旧对象。
+`Build and Push Docker Image` 在 `master` 更新、推送 `vMAJOR.MINOR.PATCH` 标签或手动触发时构建并发布镜像。`master` 发布 `latest`，版本标签发布去掉 `v` 前缀的版本号，例如 `v0.2.0` 对应 `0.2.0`。
+
+amd64 和 arm64 分别在 `ubuntu-24.04` 和 `ubuntu-24.04-arm` 上原生并行构建，各自使用独立的 GitHub Actions 缓存。构建时优先下载适配目标平台的 Python wheel，下载失败时再安装编译工具并尝试从源码构建。仅修改 `src/` 时可复用依赖层。
+
+构建前先核对远端分支或标签。两个架构的镜像分别按摘要上传到两个仓库，不改动现有标签。两边都成功后，发布任务再次核对远端提交，在每个仓库内合并多架构索引并更新标签。发布后清理 Docker Hub 的非标准标签和 GHCR 中无引用的旧对象。GHCR 清理同时保护新发布的索引、所有带标签的索引及其平台镜像和构建证明。
 
 维护者按改动范围验证功能。CodeQL 工作流扫描 Python 和 GitHub Actions，扫描结果不作为自动合并或镜像发布的门禁。
 

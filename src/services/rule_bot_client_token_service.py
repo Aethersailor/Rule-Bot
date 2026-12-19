@@ -10,8 +10,6 @@ import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Optional
-
 
 TOKEN_VERSION = 1
 TOKEN_SCOPE = "rule-bot-client:submit"
@@ -61,7 +59,9 @@ class RuleBotClientTokenService:
             )
             columns = {
                 row["name"]
-                for row in connection.execute("PRAGMA table_info(rule_bot_client_tokens)")
+                for row in connection.execute(
+                    "PRAGMA table_info(rule_bot_client_tokens)"
+                )
             }
             if "extended_expires_at" not in columns:
                 connection.execute(
@@ -98,9 +98,7 @@ class RuleBotClientTokenService:
                 """,
                 (user_id,),
             ).fetchone()
-            return bool(
-                row and int(row["notice_version"]) >= PRIVACY_NOTICE_VERSION
-            )
+            return bool(row and int(row["notice_version"]) >= PRIVACY_NOTICE_VERSION)
 
     async def consent(self, user_id: int) -> int:
         now = int(time.time())
@@ -147,10 +145,6 @@ class RuleBotClientTokenService:
             return token_cursor.rowcount > 0 or consent_cursor.rowcount > 0
 
     async def issue(self, user_id: int) -> dict:
-        if not await self.has_current_consent(user_id):
-            raise PermissionError(
-                "current Rule-Bot Client Community privacy notice is not accepted"
-            )
         now = int(time.time())
         expires_at = now + self.ttl_seconds
         subject = secrets.token_urlsafe(12)
@@ -188,10 +182,19 @@ class RuleBotClientTokenService:
         self, user_id: int, subject: str, now: int, expires_at: int
     ) -> int:
         with closing(self._connect()) as connection, connection:
+            # Consent and the rotation must belong to the same transaction.
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT version FROM rule_bot_client_tokens WHERE user_id = ?", (user_id,)
+                """SELECT t.version FROM rule_bot_client_privacy_consents AS c
+                   LEFT JOIN rule_bot_client_tokens AS t USING (user_id)
+                   WHERE c.user_id = ? AND c.notice_version >= ?""",
+                (user_id, PRIVACY_NOTICE_VERSION),
             ).fetchone()
-            version = (int(row["version"]) + 1) if row else 1
+            if row is None:
+                raise PermissionError(
+                    "current Rule-Bot Client Community privacy notice is not accepted"
+                )
+            version = (row["version"] or 0) + 1
             connection.execute(
                 """
                 INSERT INTO rule_bot_client_tokens
@@ -222,7 +225,7 @@ class RuleBotClientTokenService:
             )
             return cursor.rowcount > 0
 
-    async def verify(self, token: str) -> Optional[str]:
+    async def verify(self, token: str) -> str | None:
         payload = self._verify_signature_and_payload(token)
         if payload is None:
             return None
@@ -237,7 +240,7 @@ class RuleBotClientTokenService:
             )
         return subject
 
-    def _verify_signature_and_payload(self, token: str) -> Optional[dict]:
+    def _verify_signature_and_payload(self, token: str) -> dict | None:
         try:
             prefix, encoded_payload, signature = token.split(".", 2)
             if prefix != "rbt1" or len(token) > 512:
@@ -253,7 +256,8 @@ class RuleBotClientTokenService:
                 return None
             payload = json.loads(_b64decode(encoded_payload))
             if (
-                payload.get("v") != TOKEN_VERSION
+                not isinstance(payload, dict)
+                or payload.get("v") != TOKEN_VERSION
                 or payload.get("scope") != TOKEN_SCOPE
                 or not isinstance(payload.get("sub"), str)
                 or not 8 <= len(payload["sub"]) <= 64
@@ -270,7 +274,7 @@ class RuleBotClientTokenService:
 
     def _verify_state(
         self, subject: str, version: int, issued_at: int, expires_at: int
-    ) -> Optional[str]:
+    ) -> str | None:
         now = int(time.time())
         with closing(self._connect()) as connection, connection:
             row = connection.execute(
@@ -300,18 +304,28 @@ class RuleBotClientTokenService:
                 return None
             return subject
 
-    async def status(self, user_id: int) -> Optional[dict]:
-        async with self._lock:
-            return await asyncio.to_thread(self._status, user_id)
+    async def status(self, user_id: int) -> dict | None:
+        status, _ = await self.account(user_id)
+        return status
 
-    def _status(self, user_id: int) -> Optional[dict]:
-        with closing(self._connect()) as connection, connection:
+    async def account(self, user_id: int) -> tuple[dict | None, bool]:
+        """Read effective expiry and consent from a single consistent snapshot."""
+        async with self._lock:
+            return await asyncio.to_thread(self._account, user_id)
+
+    def _account(self, user_id: int) -> tuple[dict | None, bool]:
+        with closing(self._connect()) as connection:
             row = connection.execute(
                 """
-                SELECT version, enabled, issued_at,
-                    MAX(expires_at, COALESCE(extended_expires_at, 0)) AS expires_at
-                FROM rule_bot_client_tokens WHERE user_id = ?
+                SELECT t.version, t.enabled, t.issued_at,
+                    MAX(t.expires_at, COALESCE(t.extended_expires_at, 0)) AS expires_at,
+                    c.notice_version
+                FROM (SELECT ? AS user_id) AS account
+                LEFT JOIN rule_bot_client_tokens AS t USING (user_id)
+                LEFT JOIN rule_bot_client_privacy_consents AS c USING (user_id)
                 """,
                 (user_id,),
             ).fetchone()
-            return dict(row) if row else None
+            status = dict(row)
+            consented = (status.pop("notice_version") or 0) >= PRIVACY_NOTICE_VERSION
+            return (status if status["version"] is not None else None), consented

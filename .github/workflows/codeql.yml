@@ -17,6 +17,9 @@ jobs:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      # The CLI starts a fresh JVM for each short phase of these two scans.
+      JAVA_TOOL_OPTIONS: -XX:TieredStopAtLevel=1
     permissions:
       contents: read
       actions: read
@@ -36,10 +39,16 @@ jobs:
         persist-credentials: false
     - name: Initialize CodeQL
       uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      env:
+        # In this action revision this only prevents deleting older runner bundles
+        # before a download. CodeQL still selects its recommended CLI version.
+        CODEQL_ACTION_HAS_SET_UP_CODEQL: 'true'
       with:
         languages: ${{ matrix.language }}
         build-mode: ${{ matrix.build-mode }}
         queries: security-and-quality
+        # Python has no TRAP cache and these workflows are below the upload threshold.
+        trap-caching: false
     - name: Upload CodeQL results
       uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
       with:
